@@ -32,7 +32,7 @@ use tracing::warn;
 const WRITE_TAIL: &str = r"
 redis.call('SADD', KEYS[2], ARGV[3])
 redis.call('SADD', KEYS[3], ARGV[3])
-if tonumber(ARGV[2]) > 0 then
+if ttl > 0 then
   redis.call('EXPIRE', KEYS[1], ARGV[2])
   redis.call('EXPIRE', KEYS[2], ARGV[2])
   redis.call('EXPIRE', KEYS[3], ARGV[2])
@@ -42,8 +42,19 @@ end
 /// Insert the task hash and index it, only if absent (at-most-once create).
 /// Returns 1, or 0 if the task already exists.
 const CREATE_HEAD: &str = r"
-if redis.call('EXISTS', KEYS[1]) == 1 then
+local ttl = tonumber(ARGV[2])
+if not ttl or ttl < 0 then
+  return redis.error_reply('task TTL is invalid')
+end
+local task_kind = redis.call('TYPE', KEYS[1]).ok
+if task_kind ~= 'none' then
   return 0
+end
+for index, key in ipairs({KEYS[2], KEYS[3]}) do
+  local kind = redis.call('TYPE', key).ok
+  if kind ~= 'none' and kind ~= 'set' then
+    return redis.error_reply('task index ' .. index .. ' has wrong Redis type: ' .. kind)
+  end
 end
 redis.call('HSET', KEYS[1], 'version', 1, 'task', ARGV[1], 'terminal', ARGV[4])
 ";
@@ -55,11 +66,28 @@ redis.call('HSET', KEYS[1], 'version', 1, 'task', ARGV[1], 'terminal', ARGV[4])
 /// cannot overwrite the terminal record. Returns the new version, 0 if the
 /// task does not exist, or -1 if it is already terminal.
 const UPDATE_HEAD: &str = r"
-if redis.call('EXISTS', KEYS[1]) == 0 then
+local ttl = tonumber(ARGV[2])
+if not ttl or ttl < 0 then
+  return redis.error_reply('task TTL is invalid')
+end
+local task_kind = redis.call('TYPE', KEYS[1]).ok
+if task_kind == 'none' then
   return 0
+end
+if task_kind ~= 'hash' then
+  return redis.error_reply('task record has wrong Redis type: ' .. task_kind)
+end
+for index, key in ipairs({KEYS[2], KEYS[3]}) do
+  local kind = redis.call('TYPE', key).ok
+  if kind ~= 'none' and kind ~= 'set' then
+    return redis.error_reply('task index ' .. index .. ' has wrong Redis type: ' .. kind)
+  end
 end
 if redis.call('HGET', KEYS[1], 'terminal') == '1' then
   return -1
+end
+if not tonumber(redis.call('HGET', KEYS[1], 'version')) then
+  return redis.error_reply('task record has an invalid version')
 end
 local v = redis.call('HINCRBY', KEYS[1], 'version', 1)
 redis.call('HSET', KEYS[1], 'task', ARGV[1], 'terminal', ARGV[4])

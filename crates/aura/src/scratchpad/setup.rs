@@ -13,6 +13,95 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+const TRANSIENT_NAMESPACE: &str = "aura-private-transient";
+const STALE_TRANSIENT_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const ACTIVE_TRANSIENT_MARKER: &str = ".active";
+
+pub(crate) fn private_transient_root(scope: &str) -> std::io::Result<std::path::PathBuf> {
+    let namespace = std::env::temp_dir().join(TRANSIENT_NAMESPACE);
+    create_private_dir(&namespace)?;
+    scavenge_stale_transient_dirs(&namespace, STALE_TRANSIENT_AGE);
+    let root = namespace.join(format!("{}-{}", scope, uuid::Uuid::now_v7().simple()));
+    create_private_dir(&root)?;
+    Ok(root)
+}
+
+pub(crate) fn private_transient_run_root(scope: &str) -> std::io::Result<std::path::PathBuf> {
+    private_transient_root(scope)
+}
+
+pub(crate) fn mark_transient_root_active(root: &Path) -> std::io::Result<std::fs::File> {
+    let path = root.join(ACTIVE_TRANSIENT_MARKER);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    set_private_file_permissions(&file)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn set_private_file_permissions(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn scavenge_stale_transient_dirs(namespace: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(namespace) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(|metadata| metadata.is_dir())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale
+            && transient_root_is_inactive(&path)
+            && let Err(error) = std::fs::remove_dir_all(&path)
+        {
+            tracing::warn!(%error, path = %path.display(), "failed to scavenge stale scratchpad storage");
+        }
+    }
+}
+
+fn transient_root_is_inactive(root: &Path) -> bool {
+    let marker = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(ACTIVE_TRANSIENT_MARKER));
+    let Ok(marker) = marker else {
+        return false;
+    };
+    if set_private_file_permissions(&marker).is_err() || marker.try_lock().is_err() {
+        return false;
+    }
+    drop(marker);
+    true
+}
+
 /// Inputs required to wire up scratchpad for one agent (single-agent or worker).
 /// Callers resolve `context_window` and `initial_used` upstream so the helper
 /// can't silently paper over a missing context_window.
@@ -22,6 +111,7 @@ pub struct ScratchpadBuildInputs<'a> {
     /// Read boundary for the scratchpad tools.
     /// `None` confines reads to the scratchpad dir.
     pub read_root: Option<&'a Path>,
+    pub cleanup_root: Option<&'a Path>,
     pub scratchpad_tool_map: HashMap<String, usize>,
     pub context_window: usize,
     pub initial_used: usize,
@@ -54,6 +144,9 @@ pub async fn build_scratchpad(
     .with_max_extraction_tokens(inputs.sp_cfg.max_extraction_tokens);
 
     let mut storage = ScratchpadStorage::in_dir(inputs.storage_dir).await?;
+    if let Some(cleanup_root) = inputs.cleanup_root {
+        storage = storage.with_cleanup_root(cleanup_root.to_path_buf());
+    }
     if let Some(read_root) = inputs.read_root {
         storage = storage.with_read_root(read_root.to_path_buf());
     }
@@ -277,6 +370,7 @@ mod tests {
             sp_cfg: &sp_cfg,
             storage_dir: tmp.path(),
             read_root: None,
+            cleanup_root: None,
             scratchpad_tool_map: tool_map,
             context_window: 128_000,
             initial_used: 1_000,
@@ -291,5 +385,39 @@ mod tests {
         // Budget in the returned struct and in tools_config share the same counters.
         build.budget.record_intercepted(42);
         assert_eq!(build.tools_config.budget.scratchpad_usage().0, 42);
+    }
+
+    #[test]
+    fn private_transient_root_is_private_and_scavenges_stale_runs() {
+        let namespace = tempfile::TempDir::new().unwrap();
+        let stale = namespace.path().join("stale");
+        create_private_dir(&stale).unwrap();
+
+        scavenge_stale_transient_dirs(namespace.path(), std::time::Duration::ZERO);
+
+        assert!(!stale.exists());
+
+        let root = private_transient_root("test").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scavenger_keeps_locked_transient_runs() {
+        let namespace = tempfile::TempDir::new().unwrap();
+        let active = namespace.path().join("active");
+        create_private_dir(&active).unwrap();
+        let _lock = mark_transient_root_active(&active).unwrap();
+
+        scavenge_stale_transient_dirs(namespace.path(), std::time::Duration::ZERO);
+
+        assert!(active.exists());
     }
 }

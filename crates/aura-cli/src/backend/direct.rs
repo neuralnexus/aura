@@ -121,6 +121,7 @@ impl DirectBackend {
             pending_approvals: aura::hitl::PendingApprovals::new(),
             hitl_webhook_hmac,
             session_store: Arc::new(InMemorySessionStore::new()),
+            investigations: None,
         });
 
         let headers_map = extra_headers.into_iter().collect();
@@ -248,6 +249,7 @@ impl DirectBackend {
             pending_approvals: old.pending_approvals.clone(),
             hitl_webhook_hmac: old.hitl_webhook_hmac.clone(),
             session_store: old.session_store.clone(),
+            investigations: old.investigations.clone(),
         });
     }
 
@@ -483,6 +485,7 @@ mod tests {
             pending_approvals: aura::hitl::PendingApprovals::new(),
             hitl_webhook_hmac: None,
             session_store: Arc::new(InMemorySessionStore::new()),
+            investigations: None,
         });
         DirectBackend {
             app_state,

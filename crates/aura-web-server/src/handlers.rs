@@ -985,8 +985,40 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
                 Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
             },
         },
+        "investigations": {
+            "enabled": state.investigations.is_some(),
+        },
     }))
     .into_response()
+}
+
+/// Readiness check for dependencies required to serve durable requests.
+pub async fn readiness(State(state): State<Arc<AppState>>) -> Response {
+    let ping_started = std::time::Instant::now();
+    match state.session_store.ping().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "session_store": {
+                    "backend": state.session_store.backend().to_string(),
+                    "latency_ms": ping_started.elapsed().as_millis() as u64,
+                }
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "session_store": {
+                    "backend": state.session_store.backend().to_string(),
+                    "error": error.to_string(),
+                }
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// `GET /aura/info`: aura-native introspection. Off `/v1/` to keep the OpenAI surface clean.
@@ -1058,6 +1090,13 @@ pub async fn resolve_approval(
 ) -> Response {
     use axum::extract::FromRequest;
 
+    let hmac_authenticated = hmac.is_some();
+    let investigation_api_authorized = state
+        .investigations
+        .as_ref()
+        .and_then(|service| service.api_key())
+        .is_some_and(|key| crate::investigations::has_valid_api_key(request.headers(), key));
+
     // Branch on the HMAC configuration BEFORE deciding how to consume the
     // body, so the off state keeps the stock extractor chain (no
     // pre-buffering).
@@ -1085,6 +1124,45 @@ pub async fn resolve_approval(
             );
         }
     };
+    if !hmac_authenticated {
+        let pending = match state.pending_approvals.get(&decision_id).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::error!(%error, %decision_id, "failed to inspect pending approval ownership");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "unexpected approval lookup error",
+                    "internal_error",
+                );
+            }
+        };
+        let investigation_owned = if let Some(pending) = pending {
+            match approval_session_id(&pending.request.scope)
+                .and_then(|session_id| session_id.parse().ok())
+            {
+                Some(investigation_id) => crate::investigations::is_investigation_approval_request(
+                    &pending.request,
+                    &investigation_id,
+                ),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if investigation_owned && !investigation_api_authorized {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "valid investigation API credentials are required",
+                "authentication_error",
+            );
+        }
+    }
+    let body = match validate_approval_decision(body) {
+        Ok(body) => body,
+        Err(message) => {
+            return error_response(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
     let decision = aura::hitl::ApprovalDecision::from(body);
     match state
         .pending_approvals
@@ -1102,6 +1180,33 @@ pub async fn resolve_approval(
             "unexpected resolve error",
             "internal_error",
         ),
+    }
+}
+
+pub(crate) fn validate_approval_decision(
+    mut decision: aura::hitl::ApprovalDecisionWire,
+) -> Result<aura::hitl::ApprovalDecisionWire, &'static str> {
+    if decision
+        .reason
+        .as_ref()
+        .is_some_and(|reason| reason.chars().count() > 4_096 || reason.contains('\0'))
+    {
+        return Err("approval reason cannot exceed 4096 characters or contain NUL bytes");
+    }
+    decision.reason = decision
+        .reason
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty());
+    Ok(decision)
+}
+
+fn approval_session_id(scope: &aura::hitl::AgentScope) -> Option<&str> {
+    match scope {
+        aura::hitl::AgentScope::Single { session_id }
+        | aura::hitl::AgentScope::Worker { session_id, .. } => {
+            session_id.as_ref().map(|session_id| session_id.as_str())
+        }
+        aura::hitl::AgentScope::Coordinator { .. } => None,
     }
 }
 
@@ -1691,6 +1796,7 @@ mod tests {
             pending_approvals: aura::hitl::PendingApprovals::new(),
             hitl_webhook_hmac: None,
             session_store: Arc::new(crate::session_store::InMemorySessionStore::new()),
+            investigations: None,
         })
     }
 
@@ -1766,6 +1872,7 @@ model = "gpt-4o"
             pending_approvals: aura::hitl::PendingApprovals::new(),
             hitl_webhook_hmac: None,
             session_store: Arc::new(crate::session_store::InMemorySessionStore::new()),
+            investigations: None,
         })
     }
 
@@ -2078,10 +2185,30 @@ url = "http://127.0.0.1:9"
         use axum::routing::post;
         use tower::ServiceExt;
 
+        use crate::session_store::{InMemorySessionStore, SessionStore};
         use crate::streaming::ToolResultMode;
         use crate::types::{ActiveRequestTracker, AppState};
 
         fn test_app_state() -> Arc<AppState> {
+            app_state(aura::hitl::PendingApprovals::new(), None)
+        }
+
+        fn app_state(
+            pending_approvals: aura::hitl::PendingApprovals,
+            investigations: Option<Arc<crate::investigations::InvestigationService>>,
+        ) -> Arc<AppState> {
+            app_state_with_store(
+                pending_approvals,
+                investigations,
+                Arc::new(InMemorySessionStore::new()),
+            )
+        }
+
+        fn app_state_with_store(
+            pending_approvals: aura::hitl::PendingApprovals,
+            investigations: Option<Arc<crate::investigations::InvestigationService>>,
+            session_store: Arc<dyn SessionStore>,
+        ) -> Arc<AppState> {
             Arc::new(AppState {
                 configs: Arc::new(vec![]),
                 tool_result_mode: ToolResultMode::default(),
@@ -2098,10 +2225,44 @@ url = "http://127.0.0.1:9"
                 active_requests: Arc::new(ActiveRequestTracker::default()),
                 default_agent: None,
                 additional_tools: Arc::new(Vec::new),
-                pending_approvals: aura::hitl::PendingApprovals::new(),
+                pending_approvals,
                 hitl_webhook_hmac: None,
-                session_store: Arc::new(crate::session_store::InMemorySessionStore::new()),
+                session_store,
+                investigations,
             })
+        }
+
+        struct FailingSessionStore {
+            inner: InMemorySessionStore,
+        }
+
+        #[async_trait::async_trait]
+        impl SessionStore for FailingSessionStore {
+            fn backend(&self) -> aura_config::SessionStoreBackend {
+                aura_config::SessionStoreBackend::Redis
+            }
+
+            fn approvals(&self) -> Arc<dyn aura::session_store::ApprovalStore> {
+                self.inner.approvals()
+            }
+
+            fn tasks(&self) -> Arc<dyn a2a_server::TaskStore> {
+                self.inner.tasks()
+            }
+
+            fn bus(&self) -> Arc<dyn aura::session_store::EventBus> {
+                self.inner.bus()
+            }
+
+            fn investigations(&self) -> Arc<dyn aura::investigation::InvestigationStore> {
+                self.inner.investigations()
+            }
+
+            async fn ping(&self) -> Result<(), aura::session_store::SessionStoreError> {
+                Err(aura::session_store::SessionStoreError::Request {
+                    reason: "redis unavailable".to_string(),
+                })
+            }
         }
 
         fn approval_router(state: Arc<AppState>) -> Router {
@@ -2119,6 +2280,25 @@ url = "http://127.0.0.1:9"
                 )
                 .layer(axum::extract::Extension(super::super::IngressHmac(hmac)))
                 .with_state(state)
+        }
+
+        #[tokio::test]
+        async fn readiness_fails_when_the_session_store_is_unavailable() {
+            let state = app_state_with_store(
+                aura::hitl::PendingApprovals::new(),
+                None,
+                Arc::new(FailingSessionStore {
+                    inner: InMemorySessionStore::new(),
+                }),
+            );
+
+            let health = super::super::health(axum::extract::State(state.clone())).await;
+            assert_eq!(health.status(), axum::http::StatusCode::OK);
+            let readiness = super::super::readiness(axum::extract::State(state)).await;
+            assert_eq!(
+                readiness.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
         }
 
         #[tokio::test(start_paused = true)]
@@ -2167,6 +2347,107 @@ url = "http://127.0.0.1:9"
                 outcome,
                 aura::hitl::ApprovalOutcome::Decided(aura::hitl::ApprovalDecision::Approved)
             );
+        }
+
+        #[tokio::test]
+        async fn generic_route_requires_api_key_for_investigation_approval() {
+            let pending = aura::hitl::PendingApprovals::new();
+            let store = Arc::new(aura::session_store::InMemoryInvestigationStore::new());
+            let bus = Arc::new(aura::session_store::InMemoryEventBus::new());
+            let service = Arc::new(crate::investigations::InvestigationService::new(
+                store.clone(),
+                bus,
+                None,
+                crate::investigations::InvestigationServiceConfig {
+                    api_key: Some("investigation-secret".to_string()),
+                    ..crate::investigations::InvestigationServiceConfig::default()
+                },
+            ));
+            let record = aura::investigation::InvestigationRecord::new(
+                aura::investigation::NormalizedAlert {
+                    source: "pagerduty".to_string(),
+                    external_id: "P123".to_string(),
+                    title: "Checkout errors".to_string(),
+                    description: None,
+                    severity: Some("critical".to_string()),
+                    occurred_at: None,
+                    url: None,
+                    labels: std::collections::BTreeMap::new(),
+                    metadata: std::collections::BTreeMap::new(),
+                },
+                aura::investigation::InvestigationMode::Adaptive,
+                "sre",
+                "Find root cause",
+                None,
+            );
+            let investigation_id = record.id;
+            aura::investigation::InvestigationStore::create(
+                store.as_ref(),
+                aura::investigation::InvestigationCreate {
+                    idempotency_hash: "approval-auth".to_string(),
+                    request_fingerprint: "approval-auth-request".to_string(),
+                    record,
+                    actor: aura_events::investigation::InvestigationActor::webhook("pagerduty"),
+                    event: aura_events::investigation::InvestigationEventData::Created {
+                        mode: "adaptive".to_string(),
+                        alert_source: "pagerduty".to_string(),
+                        external_alert_id: "P123".to_string(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let decision_id = aura::hitl::DecisionId::generate();
+            let _awaiting = pending
+                .register(
+                    aura::hitl::ApprovalRequest {
+                        version: aura::hitl::PROTOCOL_VERSION,
+                        decision_id,
+                        request_id: format!(
+                            "inv_{}_r1",
+                            investigation_id.to_string().replace('-', "")
+                        ),
+                        scope: aura::hitl::AgentScope::Single {
+                            session_id: Some(aura::config::SessionId::new(
+                                investigation_id.to_string(),
+                            )),
+                        },
+                        origin: aura::hitl::ApprovalOrigin::ConfigGate {
+                            matched_pattern: "deploy_*".to_string(),
+                        },
+                        items: Vec::new(),
+                    },
+                    Duration::from_secs(60),
+                )
+                .await;
+            let app = approval_router(app_state(pending.clone(), Some(service)));
+            let request = |key: Option<&str>| {
+                let mut request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/approvals/{decision_id}"))
+                    .header("content-type", "application/json");
+                if let Some(key) = key {
+                    request = request.header("x-aura-api-key", key);
+                }
+                request
+                    .body(axum::body::Body::from(r#"{"approved": true}"#))
+                    .unwrap()
+            };
+
+            let unauthorized = app.clone().oneshot(request(None)).await.unwrap();
+            assert_eq!(unauthorized.status(), axum::http::StatusCode::UNAUTHORIZED);
+            assert!(pending.get(&decision_id).await.unwrap().is_some());
+
+            let disabled_pod = approval_router(app_state(pending.clone(), None));
+            let unauthorized = disabled_pod.oneshot(request(None)).await.unwrap();
+            assert_eq!(unauthorized.status(), axum::http::StatusCode::UNAUTHORIZED);
+            assert!(pending.get(&decision_id).await.unwrap().is_some());
+
+            let approved = app
+                .oneshot(request(Some("investigation-secret")))
+                .await
+                .unwrap();
+            assert_eq!(approved.status(), axum::http::StatusCode::NO_CONTENT);
         }
 
         #[tokio::test]
@@ -2270,6 +2551,17 @@ url = "http://127.0.0.1:9"
                 response.status(),
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY
             );
+        }
+
+        #[test]
+        fn oversized_approval_reason_is_rejected() {
+            let response =
+                super::super::validate_approval_decision(aura::hitl::ApprovalDecisionWire {
+                    approved: false,
+                    reason: Some("x".repeat(4_097)),
+                })
+                .unwrap_err();
+            assert!(response.contains("cannot exceed 4096 characters"));
         }
 
         /// One byte past the default axum body limit (2 MB).

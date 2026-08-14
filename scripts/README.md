@@ -6,7 +6,7 @@ Release and install helpers.
 | --- | --- |
 | [`install.sh`](install.sh) | Install AURA binaries from GitHub Releases |
 | [`bump-homebrew-tap.sh`](bump-homebrew-tap.sh) | Bump `mezmo/homebrew-tap` formulae to a released version |
-| [`set-version.sh`](set-version.sh) | Set the workspace and crate versions in `Cargo.toml` |
+| [`set-version.sh`](set-version.sh) | Set Cargo versions and the Helm application version |
 
 ## `install.sh`
 
@@ -91,6 +91,7 @@ set-version.sh <version>
 ```
 
 Sets `version` in the workspace `Cargo.toml` and in each `crates/*/Cargo.toml`
-that carries its own version, then runs `make update-lockfile`. Stands in for
-`cargo set-version`, which does not build against this workspace's edition 2024
-requirements.
+that carries its own version, updates the Helm chart's `appVersion`, then runs
+`make update-lockfile`. The chart package `version` remains independently
+managed. Stands in for `cargo set-version`, which does not build against this
+workspace's edition 2024 requirements.

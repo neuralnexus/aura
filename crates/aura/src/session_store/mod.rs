@@ -8,6 +8,7 @@
 //! See `docs/design/session-storage.md` and
 //! `docs/adr/2026-07-08-session-storage.md`.
 
+mod investigation_memory;
 mod memory;
 mod record;
 
@@ -20,6 +21,7 @@ use futures::Stream;
 
 use crate::hitl::{ApprovalDecision, DecisionId, ParkedApproval, ResolveError};
 
+pub use investigation_memory::InMemoryInvestigationStore;
 pub use memory::{InMemoryApprovalStore, InMemoryEventBus};
 pub use record::{InvalidRecord, OriginRecord, ParkedApprovalRecord, ScopeRecord};
 

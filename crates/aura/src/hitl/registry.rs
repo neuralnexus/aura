@@ -187,6 +187,11 @@ impl PendingApprovals {
         Ok(())
     }
 
+    /// Read the immutable request for an approval that is still pending.
+    pub async fn get(&self, id: &DecisionId) -> Result<Option<ParkedApproval>, SessionStoreError> {
+        self.0.store.get(id).await
+    }
+
     /// Expire a parked approval after timeout/cancellation so later ingress
     /// returns [`ResolveError::NotFound`].
     pub async fn remove(&self, id: &DecisionId) {
@@ -261,12 +266,14 @@ async fn wake_on_decision(
         let Some(inner) = inner.upgrade() else {
             return;
         };
-        if let Some(entry) = inner
-            .wakes
-            .lock()
-            .expect("registry lock poisoned")
-            .remove(&id)
-        {
+        let entry = {
+            inner
+                .wakes
+                .lock()
+                .expect("registry lock poisoned")
+                .remove(&id)
+        };
+        if let Some(entry) = entry {
             let _ = entry.wake.send(decision);
         }
         return;

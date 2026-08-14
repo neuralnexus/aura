@@ -691,6 +691,7 @@ mod tests {
             pending_approvals: aura::hitl::PendingApprovals::new(),
             hitl_webhook_hmac: None,
             session_store: Arc::new(crate::session_store::InMemorySessionStore::new()),
+            investigations: None,
         });
         AuraAgentExecutor::new(app_state, SharedTaskStore::default())
     }

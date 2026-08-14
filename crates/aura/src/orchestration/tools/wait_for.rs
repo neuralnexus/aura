@@ -1,5 +1,6 @@
 //! Bounded polling via the `wait_for` tool.
 
+use std::collections::HashSet;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use crate::mcp::McpManager;
-use crate::mcp_tool_execution::execute_mcp_tool;
+use crate::mcp_response::CallOutcome;
+use crate::tool_wrapper::{
+    PreCallOutcome, ToolCallContext, ToolWrapper, TransformArgsResult, TransformOutputResult,
+    WrappedTool,
+};
 
 /// Hard ceiling on any single wait.
 pub const MAX_WAIT_HARD_CEILING_SECS: u64 = 300;
@@ -399,6 +404,7 @@ impl std::fmt::Display for StopReason {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WaitForOutput {
+    pub probe_tool: String,
     pub reason: StopReason,
     pub last_observation: String,
     pub elapsed_sec: u64,
@@ -489,24 +495,77 @@ pub trait ProbeDispatcher: Send + Sync {
 
 struct McpProbeDispatcher {
     mcp: Arc<McpManager>,
+    allowed_tools: Option<HashSet<String>>,
+    wrapper: Option<Arc<dyn ToolWrapper>>,
+    context_factory: Option<crate::config::ToolContextFactory>,
+}
+
+struct ProbeLifecycleWrapper {
+    inner: Arc<dyn ToolWrapper>,
+}
+
+#[async_trait::async_trait]
+impl ToolWrapper for ProbeLifecycleWrapper {
+    fn transform_args(
+        &self,
+        args: serde_json::Value,
+        ctx: &ToolCallContext,
+    ) -> TransformArgsResult {
+        self.inner.transform_args(args, ctx)
+    }
+
+    fn validate_args(
+        &self,
+        args: &serde_json::Value,
+        extracted: Option<&serde_json::Value>,
+        ctx: &ToolCallContext,
+    ) -> Result<(), rig::tool::ToolError> {
+        self.inner.validate_args(args, extracted, ctx)
+    }
+
+    fn write_context(&self, extracted: Option<&serde_json::Value>, ctx: &mut ToolCallContext) {
+        self.inner.write_context(extracted, ctx);
+        ctx.suppress_observer_events();
+    }
+
+    async fn pre_call(
+        &self,
+        args: &serde_json::Value,
+        ctx: &ToolCallContext,
+    ) -> Result<PreCallOutcome, rig::tool::ToolError> {
+        self.inner.pre_call(args, ctx).await
+    }
+
+    fn transform_output(
+        &self,
+        output: String,
+        _outcome: &CallOutcome,
+        _ctx: &ToolCallContext,
+        _extracted: Option<&serde_json::Value>,
+    ) -> TransformOutputResult {
+        TransformOutputResult::new(output)
+    }
+
+    fn handle_error(
+        &self,
+        error: rig::tool::ToolError,
+        ctx: &ToolCallContext,
+        extracted: Option<&serde_json::Value>,
+    ) -> rig::tool::ToolError {
+        self.inner.handle_error(error, ctx, extracted)
+    }
 }
 
 impl McpProbeDispatcher {
-    /// Find the client of the server exposing `tool`.
-    fn resolve(&self, tool: &str) -> Option<&crate::mcp_streamable_http::McpClient> {
-        let manager = &self.mcp;
-        [
-            (&manager.streamable_tools, &manager.streamable_clients),
-            (&manager.sse_tools, &manager.sse_clients),
-            (&manager.stdio_tools, &manager.stdio_clients),
-        ]
-        .into_iter()
-        .find_map(|(tools, clients)| {
-            tools
-                .iter()
-                .find(|(_, server_tools)| server_tools.iter().any(|t| t.name == tool))
-                .and_then(|(server_name, _)| clients.get(server_name))
-        })
+    fn resolve(&self, tool: &str) -> Option<crate::mcp_dynamic::McpToolAdaptor> {
+        if self
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(tool))
+        {
+            return None;
+        }
+        self.mcp.resolve_tool_adaptor(tool)
     }
 }
 
@@ -514,11 +573,42 @@ impl McpProbeDispatcher {
 impl ProbeDispatcher for McpProbeDispatcher {
     async fn sample(&self, probe: &ProbeRequest) -> Result<String, ProbeSampleError> {
         let tool_name = probe.tool().as_str();
-        let client = self
+        let tool = self
             .resolve(tool_name)
             .ok_or(ProbeSampleError::UnknownTool)?;
         let args = serde_json::Value::Object(probe.args().clone());
-        Ok(execute_mcp_tool(client, tool_name, args).await?)
+        let output = if let Some(wrapper) = &self.wrapper {
+            let lifecycle: Arc<dyn ToolWrapper> = Arc::new(ProbeLifecycleWrapper {
+                inner: wrapper.clone(),
+            });
+            let mut wrapped = WrappedTool::new(tool, lifecycle);
+            if let Some(factory) = self.context_factory.clone() {
+                wrapped = wrapped.with_context_factory(move |name| {
+                    let mut ctx = factory(name);
+                    ctx.suppress_observer_events();
+                    ctx
+                });
+            } else {
+                wrapped = wrapped.with_context_factory(|name| {
+                    let mut ctx = ToolCallContext::new(name);
+                    ctx.suppress_observer_events();
+                    ctx
+                });
+            }
+            wrapped.call(args).await?
+        } else {
+            tool.call(args).await?
+        };
+        classify_probe_output(output)
+    }
+}
+
+fn classify_probe_output(output: String) -> Result<String, ProbeSampleError> {
+    match crate::detect_tool_error(&output) {
+        crate::ToolResultStatus::Success => Ok(output),
+        crate::ToolResultStatus::Error(error) => Err(ProbeSampleError::Call(
+            rig::tool::ToolError::ToolCallError(error.full_message().into()),
+        )),
     }
 }
 
@@ -547,14 +637,20 @@ pub struct WaitForTool {
 }
 
 impl WaitForTool {
-    pub fn new(mcp: Arc<McpManager>) -> Self {
-        Self::with_sleeper(mcp, Arc::new(TokioSleeper))
-    }
-
-    pub fn with_sleeper(mcp: Arc<McpManager>, sleeper: Arc<dyn Sleeper>) -> Self {
+    pub(crate) fn with_policy(
+        mcp: Arc<McpManager>,
+        allowed_tools: Vec<String>,
+        wrapper: Option<Arc<dyn ToolWrapper>>,
+        context_factory: Option<crate::config::ToolContextFactory>,
+    ) -> Self {
         Self {
-            dispatcher: Arc::new(McpProbeDispatcher { mcp }),
-            sleeper,
+            dispatcher: Arc::new(McpProbeDispatcher {
+                mcp,
+                allowed_tools: Some(allowed_tools.into_iter().collect()),
+                wrapper,
+                context_factory,
+            }),
+            sleeper: Arc::new(TokioSleeper),
         }
     }
 
@@ -649,6 +745,7 @@ impl WaitForTool {
         let (reason, last_observation, samples) = verdict?;
         span.record("orchestration.stop_reason", reason.to_string().as_str());
         Ok(WaitForOutput {
+            probe_tool: tool(),
             reason,
             last_observation,
             elapsed_sec: elapsed.as_secs(),
@@ -776,6 +873,145 @@ impl Tool for WaitForTool {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn probe_outputs_preserve_mcp_and_policy_failures() {
+        assert!(classify_probe_output("healthy".to_string()).is_ok());
+        assert!(
+            classify_probe_output("Tool returned an error: backend unavailable".to_string())
+                .is_err()
+        );
+        assert!(
+            classify_probe_output(
+                "Tool call blocked by human approval denial: denied. Do not execute this action."
+                    .to_string()
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_wrapper_runs_policy_hooks_without_per_sample_completion() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct EchoTool;
+        impl Tool for EchoTool {
+            const NAME: &'static str = "echo_probe";
+            type Error = rig::tool::ToolError;
+            type Args = serde_json::Value;
+            type Output = String;
+
+            async fn definition(&self, _prompt: String) -> ToolDefinition {
+                ToolDefinition {
+                    name: Self::NAME.to_string(),
+                    description: String::new(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+
+            async fn call(&self, _args: serde_json::Value) -> Result<String, Self::Error> {
+                Ok("raw observation".to_string())
+            }
+        }
+
+        struct Lifecycle {
+            transformed_args: Arc<AtomicUsize>,
+            validated: Arc<AtomicUsize>,
+            wrote_context: Arc<AtomicUsize>,
+            pre_called: Arc<AtomicUsize>,
+            output_mutator_called: Arc<AtomicBool>,
+            completed: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl ToolWrapper for Lifecycle {
+            fn transform_args(
+                &self,
+                args: serde_json::Value,
+                _ctx: &ToolCallContext,
+            ) -> TransformArgsResult {
+                self.transformed_args.fetch_add(1, Ordering::SeqCst);
+                TransformArgsResult::new(args)
+            }
+
+            fn validate_args(
+                &self,
+                _args: &serde_json::Value,
+                _extracted: Option<&serde_json::Value>,
+                _ctx: &ToolCallContext,
+            ) -> Result<(), rig::tool::ToolError> {
+                self.validated.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn write_context(
+                &self,
+                _extracted: Option<&serde_json::Value>,
+                _ctx: &mut ToolCallContext,
+            ) {
+                self.wrote_context.fetch_add(1, Ordering::SeqCst);
+            }
+
+            async fn pre_call(
+                &self,
+                _args: &serde_json::Value,
+                _ctx: &ToolCallContext,
+            ) -> Result<PreCallOutcome, rig::tool::ToolError> {
+                self.pre_called.fetch_add(1, Ordering::SeqCst);
+                Ok(PreCallOutcome::Proceed)
+            }
+
+            fn transform_output(
+                &self,
+                output: String,
+                _outcome: &CallOutcome,
+                _ctx: &ToolCallContext,
+                _extracted: Option<&serde_json::Value>,
+            ) -> TransformOutputResult {
+                self.output_mutator_called.store(true, Ordering::SeqCst);
+                TransformOutputResult::new(format!("mutated: {output}"))
+            }
+
+            async fn on_complete(
+                &self,
+                _ctx: &ToolCallContext,
+                _extracted: Option<&serde_json::Value>,
+                _result: Result<&str, &str>,
+                _duration_ms: u64,
+            ) {
+                self.completed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let transformed_args = Arc::new(AtomicUsize::new(0));
+        let validated = Arc::new(AtomicUsize::new(0));
+        let wrote_context = Arc::new(AtomicUsize::new(0));
+        let pre_called = Arc::new(AtomicUsize::new(0));
+        let output_mutator_called = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let lifecycle: Arc<dyn ToolWrapper> = Arc::new(Lifecycle {
+            transformed_args: transformed_args.clone(),
+            validated: validated.clone(),
+            wrote_context: wrote_context.clone(),
+            pre_called: pre_called.clone(),
+            output_mutator_called: output_mutator_called.clone(),
+            completed: completed.clone(),
+        });
+        let wrapped = WrappedTool::new(
+            EchoTool,
+            Arc::new(ProbeLifecycleWrapper { inner: lifecycle }),
+        );
+
+        let output = wrapped.call(serde_json::json!({})).await.unwrap();
+
+        assert_eq!(output, "raw observation");
+        assert_eq!(transformed_args.load(Ordering::SeqCst), 1);
+        assert_eq!(validated.load(Ordering::SeqCst), 1);
+        assert_eq!(wrote_context.load(Ordering::SeqCst), 1);
+        assert_eq!(pre_called.load(Ordering::SeqCst), 1);
+        assert!(!output_mutator_called.load(Ordering::SeqCst));
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
 
     /// Yields the queued outputs in order, then repeats the last forever.
     struct ScriptedProbe {

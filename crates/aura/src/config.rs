@@ -8,7 +8,7 @@
 
 use crate::hitl::HitlRuntime;
 use crate::scratchpad::ScratchpadToolsConfig;
-use crate::tool_wrapper::{ToolCallContext, ToolWrapper};
+use crate::tool_wrapper::{ToolCallContext, ToolExecutionGate, ToolWrapper};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -81,6 +81,9 @@ pub struct AgentRuntimeConfig {
     /// `{memory_dir}/{run_id}/iteration-{n}/scratchpad/` (orchestration).
     /// `[orchestration.artifacts].memory_dir` is still honored as a legacy fallback.
     pub memory_dir: Option<String>,
+    pub suppress_orchestration_persistence: bool,
+    pub private_scratchpad_storage: bool,
+    pub emit_tool_evidence_markers: bool,
     /// Orchestration mode configuration (multi-agent workflows)
     pub orchestration: Option<OrchestrationConfig>,
 
@@ -95,7 +98,10 @@ pub struct AgentRuntimeConfig {
     // The orchestrator uses these to inject tool wrappers and override preambles.
     /// Optional tool wrapper applied to all MCP tools.
     /// When set, all MCP tools are wrapped with this wrapper.
-    pub tool_wrapper: Option<Arc<dyn ToolWrapper + Send + Sync>>,
+    pub tool_wrapper: Option<Arc<dyn ToolWrapper>>,
+
+    /// Request-scoped authorization for tool execution.
+    pub tool_execution_gate: Option<Arc<dyn ToolExecutionGate>>,
 
     /// Factory for creating ToolCallContext per tool.
     /// Allows callers to inject metadata (task_id, attempt) into wrapped tool calls.
@@ -160,10 +166,14 @@ impl Clone for AgentRuntimeConfig {
             mcp: self.mcp.clone(),
             tools: self.tools.clone(),
             memory_dir: self.memory_dir.clone(),
+            suppress_orchestration_persistence: self.suppress_orchestration_persistence,
+            private_scratchpad_storage: self.private_scratchpad_storage,
+            emit_tool_evidence_markers: self.emit_tool_evidence_markers,
             orchestration: self.orchestration.clone(),
             worker_skills: self.worker_skills.clone(),
             // Arc fields clone the Arc (shared reference)
             tool_wrapper: self.tool_wrapper.clone(),
+            tool_execution_gate: self.tool_execution_gate.clone(),
             tool_context_factory: self.tool_context_factory.clone(),
             preamble_override: self.preamble_override.clone(),
             mcp_filter: self.mcp_filter.clone(),
@@ -188,10 +198,26 @@ impl std::fmt::Debug for AgentRuntimeConfig {
             .field("vector_stores", &self.vector_stores)
             .field("mcp", &self.mcp)
             .field("tools", &self.tools)
+            .field(
+                "suppress_orchestration_persistence",
+                &self.suppress_orchestration_persistence,
+            )
+            .field(
+                "private_scratchpad_storage",
+                &self.private_scratchpad_storage,
+            )
+            .field(
+                "emit_tool_evidence_markers",
+                &self.emit_tool_evidence_markers,
+            )
             .field("orchestration", &self.orchestration)
             .field(
                 "tool_wrapper",
                 &self.tool_wrapper.as_ref().map(|_| "<wrapper>"),
+            )
+            .field(
+                "tool_execution_gate",
+                &self.tool_execution_gate.as_ref().map(|_| "<gate>"),
             )
             .field(
                 "tool_context_factory",
@@ -229,6 +255,13 @@ impl std::fmt::Debug for AgentRuntimeConfig {
 }
 
 impl AgentRuntimeConfig {
+    /// Append stable evidence metadata to final model-visible tool results.
+    #[must_use]
+    pub fn with_tool_evidence_markers(mut self) -> Self {
+        self.emit_tool_evidence_markers = true;
+        self
+    }
+
     /// Check if orchestration mode is enabled.
     ///
     /// Returns true if the `[orchestration]` section exists and `enabled = true`.
@@ -295,6 +328,16 @@ impl AgentRuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_evidence_markers_are_opt_in() {
+        assert!(!AgentRuntimeConfig::default().emit_tool_evidence_markers);
+        assert!(
+            AgentRuntimeConfig::default()
+                .with_tool_evidence_markers()
+                .emit_tool_evidence_markers
+        );
+    }
 
     #[test]
     fn test_tool_matches_filter_none() {

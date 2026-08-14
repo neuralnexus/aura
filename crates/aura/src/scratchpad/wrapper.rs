@@ -7,9 +7,8 @@ use crate::mcp_response::CallOutcome;
 use crate::orchestration::persistence_wrapper::strip_artifact_footer;
 use crate::tool_wrapper::{ToolCallContext, ToolWrapper, TransformOutputResult};
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Build the primary "this lives in a file, explore it with these tools"
@@ -116,9 +115,7 @@ impl ToolWrapper for ScratchpadWrapper {
         // an identical pointer string. The orchestration `DuplicateCallGuard`
         // runs after this wrapper and compares pointer strings; a fresh UUID
         // every call would defeat duplicate detection on intercepted tools.
-        let mut hasher = DefaultHasher::new();
-        content.hash(&mut hasher);
-        let content_hash = format!("{:016x}", hasher.finish());
+        let content_hash = hex::encode(Sha256::digest(content.as_bytes()));
 
         let file_id = format!(
             "task_{}-{}-{}-{}-{}",
@@ -150,6 +147,7 @@ impl ToolWrapper for ScratchpadWrapper {
         let write = self.storage.write_output_sync(&file_id, content);
         match write {
             Ok(result) => {
+                ctx.set_scratchpad_content_hash(content_hash.clone());
                 let filename = result
                     .path
                     .file_name()
@@ -161,7 +159,7 @@ impl ToolWrapper for ScratchpadWrapper {
 
                 let headline = format!(
                     "[scratchpad: output saved to '{filename}' (~{token_count} tokens, \
-                     {line_count} lines, format={fmt})]",
+                     {line_count} lines, format={fmt}, sha256={content_hash})]",
                     fmt = format.as_str(),
                 );
                 let mut pointer = build_file_pointer(&headline, &filename);
@@ -325,6 +323,7 @@ mod tests {
         let wrapper = ScratchpadWrapper::new(tools, storage, budget);
 
         let large_output = (0..200).map(|i| format!("entry_{i} ")).collect::<String>();
+        let expected_hash = hex::encode(Sha256::digest(large_output.as_bytes()));
         let mut ctx = ToolCallContext::new("echo_large");
         ctx.task_id = Some(3);
         ctx.tool_initiator_id = "worker_loop".to_string();
@@ -336,6 +335,7 @@ mod tests {
             r1.output, r2.output,
             "identical raw output must produce identical pointer strings so DuplicateCallGuard can detect loops"
         );
+        assert!(r1.output.contains(&format!("sha256={expected_hash}")));
     }
 
     #[tokio::test]

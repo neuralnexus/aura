@@ -278,12 +278,8 @@ pub struct TaskExecutionRecord {
 
 /// Manages execution artifact persistence (async).
 ///
-/// Tracks in-flight async writes via `in_flight` / `drain_notify` so callers
-/// can wait for all fire-and-forget `on_complete` persistence hooks to finish
-/// before reading back artifacts. The `Arc` counter and notify fields live
-/// outside the Mutex so increment/decrement is lock-free, but `on_complete`
-/// still acquires the Mutex for the actual file I/O — callers must release
-/// the Mutex before calling `drain()` to avoid deadlock.
+/// Provides in-flight write tracking and drain notification alongside the
+/// persisted orchestration artifacts.
 #[derive(Clone)]
 pub struct ExecutionPersistence {
     base_path: PathBuf,
@@ -293,6 +289,23 @@ pub struct ExecutionPersistence {
     enabled: bool,
     in_flight: Arc<AtomicUsize>,
     drain_notify: Arc<Notify>,
+    _transient_root: Option<Arc<TransientRoot>>,
+}
+
+struct TransientRoot {
+    path: PathBuf,
+    active: Option<std::fs::File>,
+}
+
+impl Drop for TransientRoot {
+    fn drop(&mut self) {
+        drop(self.active.take());
+        if let Err(error) = std::fs::remove_dir_all(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %self.path.display(), "failed to remove transient orchestration storage");
+        }
+    }
 }
 
 impl ExecutionPersistence {
@@ -357,6 +370,7 @@ impl ExecutionPersistence {
             enabled: true,
             in_flight: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
+            _transient_root: None,
         })
     }
 
@@ -412,14 +426,28 @@ impl ExecutionPersistence {
 
     /// Create a disabled persistence manager (no-op writes).
     pub fn disabled() -> Self {
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let base_path = crate::scratchpad::private_transient_run_root("orchestration")
+            .unwrap_or_else(|error| {
+                panic!("failed to initialize transient orchestration storage: {error}")
+            });
+        let active =
+            crate::scratchpad::mark_transient_root_active(&base_path).unwrap_or_else(|error| {
+                panic!("failed to lock transient orchestration storage: {error}")
+            });
+        let transient_root = Arc::new(TransientRoot {
+            path: base_path.clone(),
+            active: Some(active),
+        });
         Self {
-            base_path: PathBuf::new(),
-            run_id: uuid::Uuid::new_v4().to_string(),
+            base_path: base_path.clone(),
+            run_id,
             session_id: None,
             current_iteration: 1,
             enabled: false,
             in_flight: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
+            _transient_root: Some(transient_root),
         }
     }
 
@@ -450,9 +478,6 @@ impl ExecutionPersistence {
     }
 
     /// Arc handle to the in-flight write counter.
-    ///
-    /// Shared with `PersistenceWrapper` instances so fire-and-forget
-    /// `on_complete` hooks can increment/decrement without holding the Mutex.
     pub fn in_flight_counter(&self) -> Arc<AtomicUsize> {
         self.in_flight.clone()
     }
@@ -1203,6 +1228,35 @@ mod tests {
         // All writes should succeed but do nothing
         let result = persistence.write_plan(&Plan::new("test")).await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn disabled_persistence_uses_isolated_lifecycle_storage() {
+        let persistence = ExecutionPersistence::disabled();
+        let clone = persistence.clone();
+        let path = persistence.iteration_path().join("scratchpad");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(path.exists());
+
+        drop(persistence);
+        assert!(path.exists());
+        drop(clone);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn disabled_persistence_storage_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let persistence = ExecutionPersistence::disabled();
+        let mode = std::fs::metadata(persistence.run_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+
+        assert_eq!(mode, 0o700);
     }
 
     // ========================================================================

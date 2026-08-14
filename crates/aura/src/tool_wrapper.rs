@@ -45,6 +45,7 @@ use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use crate::config::ToolContextFactory;
 use crate::mcp_response::CallOutcome;
@@ -61,6 +62,8 @@ pub struct ToolCallContext {
     pub tool_initiator_id: String,
     /// Optional correlation ID for tracing
     pub correlation_id: Option<String>,
+    /// Observer-generated tool call ID.
+    pub observer_call_id: Option<String>,
     /// Optional task context (for orchestration)
     pub task_id: Option<usize>,
     /// Optional attempt number (for retries)
@@ -69,6 +72,10 @@ pub struct ToolCallContext {
     pub metadata: Option<Value>,
     /// Agent's authored reasoning for the pending tool call.
     pub tool_call_intent: Option<String>,
+    tool_evidence_id: Option<String>,
+    scratchpad_content_hash: Arc<Mutex<Option<String>>>,
+    wrapper_completion_count: Arc<Mutex<Option<usize>>>,
+    suppress_observer_events: bool,
 }
 
 impl ToolCallContext {
@@ -103,6 +110,58 @@ impl ToolCallContext {
     pub fn with_metadata(mut self, metadata: Value) -> Self {
         self.metadata = Some(metadata);
         self
+    }
+
+    pub(crate) fn suppress_observer_events(&mut self) {
+        self.suppress_observer_events = true;
+    }
+
+    pub(crate) fn observer_events_suppressed(&self) -> bool {
+        self.suppress_observer_events
+    }
+
+    pub(crate) fn ensure_tool_evidence_id(&mut self) {
+        self.tool_evidence_id
+            .get_or_insert_with(|| format!("ev_{}", uuid::Uuid::now_v7().simple()));
+    }
+
+    pub(crate) fn tool_evidence_id(&self) -> Option<&str> {
+        self.tool_evidence_id.as_deref()
+    }
+
+    pub(crate) fn set_scratchpad_content_hash(&self, hash: String) {
+        *self
+            .scratchpad_content_hash
+            .lock()
+            .expect("scratchpad content hash lock poisoned") = Some(hash);
+    }
+
+    pub(crate) fn scratchpad_content_hash(&self) -> Option<String> {
+        self.scratchpad_content_hash
+            .lock()
+            .expect("scratchpad content hash lock poisoned")
+            .clone()
+    }
+
+    fn begin_wrapper_lifecycle(&self) {
+        *self
+            .wrapper_completion_count
+            .lock()
+            .expect("wrapper lifecycle lock poisoned") = Some(0);
+    }
+
+    fn mark_wrapper_started(&self, count: usize) {
+        *self
+            .wrapper_completion_count
+            .lock()
+            .expect("wrapper lifecycle lock poisoned") = Some(count);
+    }
+
+    fn wrapper_completion_count(&self) -> Option<usize> {
+        *self
+            .wrapper_completion_count
+            .lock()
+            .expect("wrapper lifecycle lock poisoned")
     }
 }
 
@@ -162,6 +221,38 @@ pub enum PreCallOutcome {
     Proceed,
     /// Skip the wrapped tool and return this output as a successful tool result.
     ShortCircuit { output: String },
+}
+
+/// Request-scoped authorization checked immediately before a tool executes.
+#[async_trait]
+pub trait ToolExecutionGate: Send + Sync {
+    async fn check(&self) -> Result<(), String>;
+}
+
+#[derive(Clone)]
+pub(crate) struct ExecutionGateWrapper {
+    gate: Arc<dyn ToolExecutionGate>,
+}
+
+impl ExecutionGateWrapper {
+    pub(crate) fn new(gate: Arc<dyn ToolExecutionGate>) -> Self {
+        Self { gate }
+    }
+}
+
+#[async_trait]
+impl ToolWrapper for ExecutionGateWrapper {
+    async fn pre_call(
+        &self,
+        _args: &Value,
+        _ctx: &ToolCallContext,
+    ) -> Result<PreCallOutcome, ToolError> {
+        self.gate
+            .check()
+            .await
+            .map(|()| PreCallOutcome::Proceed)
+            .map_err(|error| ToolError::ToolCallError(error.into()))
+    }
 }
 
 impl TransformOutputResult {
@@ -397,6 +488,14 @@ where
     }
 }
 
+struct AbortTaskOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl<T> RigTool for WrappedTool<T>
 where
     T: RigTool<Args = Value, Output = String, Error = ToolError> + Send + Sync + Clone + 'static,
@@ -472,7 +571,7 @@ where
                 let wrapper_clone = wrapper.clone();
                 let ctx_clone = ctx.clone();
                 let extracted_clone = extracted.clone();
-                tokio::spawn(async move {
+                let completion = tokio::spawn(async move {
                     wrapper_clone
                         .on_complete(
                             &ctx_clone,
@@ -482,6 +581,10 @@ where
                         )
                         .await;
                 });
+                let _abort_completion = AbortTaskOnDrop(completion.abort_handle());
+                if let Err(error) = completion.await {
+                    tracing::warn!(%error, "tool completion hook failed");
+                }
 
                 return Err(validation_error);
             }
@@ -501,6 +604,7 @@ where
                 async move { pre_wrapper.pre_call(&pre_args, &pre_ctx).await },
                 pre_span,
             ));
+            let _abort_pre_call = AbortTaskOnDrop(pre_handle.abort_handle());
             let pre_call_result = match pre_handle.await {
                 Ok(r) => r,
                 Err(join_error) => Err(ToolError::ToolCallError(join_error.into())),
@@ -514,7 +618,7 @@ where
                     let ctx_clone = ctx.clone();
                     let extracted_clone = extracted.clone();
                     let output_clone = output.clone();
-                    tokio::spawn(async move {
+                    let completion = tokio::spawn(async move {
                         wrapper_clone
                             .on_complete(
                                 &ctx_clone,
@@ -524,6 +628,10 @@ where
                             )
                             .await;
                     });
+                    let _abort_completion = AbortTaskOnDrop(completion.abort_handle());
+                    if let Err(error) = completion.await {
+                        tracing::warn!(%error, "tool completion hook failed");
+                    }
 
                     return Ok(output);
                 }
@@ -534,7 +642,7 @@ where
                     let wrapper_clone = wrapper.clone();
                     let ctx_clone = ctx.clone();
                     let extracted_clone = extracted.clone();
-                    tokio::spawn(async move {
+                    let completion = tokio::spawn(async move {
                         wrapper_clone
                             .on_complete(
                                 &ctx_clone,
@@ -544,6 +652,10 @@ where
                             )
                             .await;
                     });
+                    let _abort_completion = AbortTaskOnDrop(completion.abort_handle());
+                    if let Err(error) = completion.await {
+                        tracing::warn!(%error, "tool completion hook failed");
+                    }
 
                     return Err(pre_call_error);
                 }
@@ -558,6 +670,7 @@ where
                 async move { inner_clone.call(args_clone).await },
                 tool_span,
             ));
+            let _abort_inner = AbortTaskOnDrop(result_handle.abort_handle());
 
             let result = match result_handle.await {
                 Ok(r) => r,
@@ -577,12 +690,12 @@ where
                         tracing::warn!("Tool wrapper warning for {}: {}", tool_name, warning);
                     }
 
-                    // Spawn async completion hook (fire-and-forget, don't block the response)
+                    // Await the spawned hook so completion events cannot trail the tool result.
                     let wrapper_clone = wrapper.clone();
                     let ctx_clone = ctx.clone();
                     let extracted_clone = extracted.clone();
                     let output_clone = transformed.output.clone();
-                    tokio::spawn(async move {
+                    let completion = tokio::spawn(async move {
                         wrapper_clone
                             .on_complete(
                                 &ctx_clone,
@@ -592,6 +705,10 @@ where
                             )
                             .await;
                     });
+                    let _abort_completion = AbortTaskOnDrop(completion.abort_handle());
+                    if let Err(error) = completion.await {
+                        tracing::warn!(%error, "tool completion hook failed");
+                    }
 
                     Ok(transformed.output)
                 }
@@ -599,11 +716,11 @@ where
                     let transformed_error = wrapper.handle_error(error, &ctx, extracted.as_ref());
                     let error_msg = transformed_error.to_string();
 
-                    // Spawn async completion hook (fire-and-forget, don't block the response)
+                    // Await the spawned hook so completion events cannot trail the tool result.
                     let wrapper_clone = wrapper.clone();
                     let ctx_clone = ctx.clone();
                     let extracted_clone = extracted.clone();
-                    tokio::spawn(async move {
+                    let completion = tokio::spawn(async move {
                         wrapper_clone
                             .on_complete(
                                 &ctx_clone,
@@ -613,6 +730,10 @@ where
                             )
                             .await;
                     });
+                    let _abort_completion = AbortTaskOnDrop(completion.abort_handle());
+                    if let Err(error) = completion.await {
+                        tracing::warn!(%error, "tool completion hook failed");
+                    }
 
                     Err(transformed_error)
                 }
@@ -705,7 +826,11 @@ impl ToolWrapper for ComposedWrapper {
         // Forward to each wrapper in order, short-circuiting on the first
         // non-proceed outcome. Without this, a composed gate (e.g. HITL) would
         // silently inherit the no-op default and never run.
-        for wrapper in &self.wrappers {
+        ctx.begin_wrapper_lifecycle();
+        for (index, wrapper) in self.wrappers.iter().enumerate() {
+            // Mark the wrapper before invoking it so its completion hook runs
+            // even when its own pre_call rejects or short-circuits.
+            ctx.mark_wrapper_started(index + 1);
             match wrapper.pre_call(args, ctx).await? {
                 PreCallOutcome::Proceed => {}
                 outcome @ PreCallOutcome::ShortCircuit { .. } => return Ok(outcome),
@@ -748,8 +873,14 @@ impl ToolWrapper for ComposedWrapper {
         result: Result<&str, &str>,
         duration_ms: u64,
     ) {
-        // Call all wrappers (could parallelize with join_all if needed)
-        for wrapper in &self.wrappers {
+        // A validation failure happens before pre_call and keeps the historical
+        // all-wrapper cleanup behavior. Once pre_call begins, only wrappers
+        // actually entered receive completion; later wrappers have no matching
+        // lifecycle to complete.
+        let completion_count = ctx
+            .wrapper_completion_count()
+            .unwrap_or(self.wrappers.len());
+        for wrapper in self.wrappers.iter().take(completion_count) {
             wrapper
                 .on_complete(ctx, extracted, result, duration_ms)
                 .await;
@@ -1017,6 +1148,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn call_waits_for_completion_hook() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CompletionWrapper(Arc<AtomicBool>);
+        #[async_trait]
+        impl ToolWrapper for CompletionWrapper {
+            async fn on_complete(
+                &self,
+                _ctx: &ToolCallContext,
+                _extracted: Option<&Value>,
+                _result: Result<&str, &str>,
+                _duration_ms: u64,
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
+        let wrapped = WrappedTool::new(
+            RecordingInner { ran },
+            Arc::new(CompletionWrapper(completed.clone())),
+        );
+
+        wrapped.call(serde_json::json!({})).await.unwrap();
+
+        assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_wrapped_call_aborts_spawned_inner_tool() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropMarker(Arc<AtomicBool>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Clone)]
+        struct BlockingInner {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl RigTool for BlockingInner {
+            const NAME: &'static str = "blocking_inner";
+            type Error = ToolError;
+            type Args = Value;
+            type Output = String;
+
+            async fn definition(&self, _prompt: String) -> rig::completion::ToolDefinition {
+                rig::completion::ToolDefinition {
+                    name: Self::NAME.to_string(),
+                    description: String::new(),
+                    parameters: serde_json::json!({ "type": "object" }),
+                }
+            }
+
+            async fn call(&self, _args: Value) -> Result<String, ToolError> {
+                let _drop_marker = DropMarker(self.dropped.clone());
+                self.started.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let wrapped = WrappedTool::new(
+            BlockingInner {
+                started: started.clone(),
+                dropped: dropped.clone(),
+            },
+            Arc::new(NoOpWrapper),
+        );
+        let call = tokio::spawn(async move { wrapped.call(serde_json::json!({})).await });
+        started.notified().await;
+
+        call.abort();
+        let _ = call.await;
+        for _ in 0..10 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn composed_pre_call_short_circuits_on_first_rejection() {
         use std::sync::atomic::Ordering;
 
@@ -1062,5 +1285,119 @@ mod tests {
             !second_ran.load(Ordering::SeqCst),
             "wrappers after the first rejection must not run"
         );
+    }
+
+    #[tokio::test]
+    async fn completion_only_runs_for_composed_wrappers_whose_pre_call_began() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Stops(Arc<AtomicUsize>);
+        #[async_trait]
+        impl ToolWrapper for Stops {
+            async fn pre_call(
+                &self,
+                _args: &Value,
+                _ctx: &ToolCallContext,
+            ) -> Result<PreCallOutcome, ToolError> {
+                Ok(PreCallOutcome::ShortCircuit {
+                    output: "approval denied".to_string(),
+                })
+            }
+
+            async fn on_complete(
+                &self,
+                _ctx: &ToolCallContext,
+                _extracted: Option<&Value>,
+                _result: Result<&str, &str>,
+                _duration_ms: u64,
+            ) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct Later {
+            pre_calls: Arc<AtomicUsize>,
+            completions: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl ToolWrapper for Later {
+            async fn pre_call(
+                &self,
+                _args: &Value,
+                _ctx: &ToolCallContext,
+            ) -> Result<PreCallOutcome, ToolError> {
+                self.pre_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PreCallOutcome::Proceed)
+            }
+
+            async fn on_complete(
+                &self,
+                _ctx: &ToolCallContext,
+                _extracted: Option<&Value>,
+                _result: Result<&str, &str>,
+                _duration_ms: u64,
+            ) {
+                self.completions.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let first_completions = Arc::new(AtomicUsize::new(0));
+        let later_pre_calls = Arc::new(AtomicUsize::new(0));
+        let later_completions = Arc::new(AtomicUsize::new(0));
+        let wrapper = Arc::new(ComposedWrapper::new(vec![
+            Arc::new(Stops(first_completions.clone())),
+            Arc::new(Later {
+                pre_calls: later_pre_calls.clone(),
+                completions: later_completions.clone(),
+            }),
+        ]));
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrapped = WrappedTool::new(RecordingInner { ran: ran.clone() }, wrapper);
+
+        let output = wrapped.call(serde_json::json!({})).await.unwrap();
+
+        assert_eq!(output, "approval denied");
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(first_completions.load(Ordering::SeqCst), 1);
+        assert_eq!(later_pre_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(later_completions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn execution_gate_can_be_composed_as_the_final_pre_call_check() {
+        struct Approval(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        #[async_trait]
+        impl ToolWrapper for Approval {
+            async fn pre_call(
+                &self,
+                _args: &Value,
+                _ctx: &ToolCallContext,
+            ) -> Result<PreCallOutcome, ToolError> {
+                self.0.lock().unwrap().push("approval");
+                Ok(PreCallOutcome::Proceed)
+            }
+        }
+
+        struct Gate(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        #[async_trait]
+        impl ToolExecutionGate for Gate {
+            async fn check(&self) -> Result<(), String> {
+                self.0.lock().unwrap().push("execution_gate");
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let composed = ComposedWrapper::new(vec![
+            Arc::new(Approval(calls.clone())),
+            Arc::new(ExecutionGateWrapper::new(Arc::new(Gate(calls.clone())))),
+        ]);
+
+        let result = composed
+            .pre_call(&serde_json::json!({}), &ToolCallContext::new("tool"))
+            .await;
+
+        assert_eq!(result.unwrap(), PreCallOutcome::Proceed);
+        assert_eq!(*calls.lock().unwrap(), ["approval", "execution_gate"]);
     }
 }

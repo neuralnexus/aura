@@ -63,6 +63,40 @@ impl RedisEventBus {
     fn channel_name(&self, topic: &str) -> String {
         format!("{}:bus:{topic}", self.key_prefix)
     }
+
+    pub(crate) async fn verify_subscription_lifecycle(
+        &self,
+        topic: &str,
+    ) -> Result<(), SessionStoreError> {
+        let channel = self.channel_name(topic);
+        let (subscribe_ack, subscribe_ready) = oneshot::channel();
+        self.commands
+            .send(BusCommand::Subscribe {
+                channel: channel.clone(),
+                ack: subscribe_ack,
+            })
+            .map_err(|_| dispatcher_stopped())?;
+        let _receiver = tokio::time::timeout(self.subscribe_timeout, subscribe_ready)
+            .await
+            .map_err(|_| SessionStoreError::Request {
+                reason: "timed out verifying pub/sub subscribe".to_string(),
+            })?
+            .map_err(|_| dispatcher_stopped())??;
+
+        let (unsubscribe_ack, unsubscribe_ready) = oneshot::channel();
+        self.commands
+            .send(BusCommand::Unsubscribe {
+                channel,
+                ack: Some(unsubscribe_ack),
+            })
+            .map_err(|_| dispatcher_stopped())?;
+        tokio::time::timeout(self.subscribe_timeout, unsubscribe_ready)
+            .await
+            .map_err(|_| SessionStoreError::Request {
+                reason: "timed out verifying pub/sub unsubscribe".to_string(),
+            })?
+            .map_err(|_| dispatcher_stopped())?
+    }
 }
 
 #[async_trait]
@@ -134,6 +168,7 @@ impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
         let _ = self.commands.send(BusCommand::Unsubscribe {
             channel: std::mem::take(&mut self.channel),
+            ack: None,
         });
     }
 }
@@ -145,6 +180,7 @@ enum BusCommand {
     },
     Unsubscribe {
         channel: String,
+        ack: Option<oneshot::Sender<Result<(), SessionStoreError>>>,
     },
 }
 
@@ -285,7 +321,9 @@ async fn handle_command(
                 }
             }
         },
-        BusCommand::Unsubscribe { channel } => {
+        BusCommand::Unsubscribe { channel, ack } => {
+            let mut outcome = Ok(());
+            let mut after = AfterCommand::Continue;
             if let Entry::Occupied(mut entry) = topics.entry(channel) {
                 let topic = entry.get_mut();
                 // The dispatcher counts subscribers itself rather than using
@@ -297,15 +335,18 @@ async fn handle_command(
                     // An orphaned redis-side subscription only costs
                     // discarded deliveries until reconnect, but an
                     // unresponsive sink means the connection is gone.
-                    if sink_call(sink.unsubscribe(&channel), sink_timeout)
-                        .await
-                        .is_err()
-                    {
-                        return AfterCommand::Reconnect;
+                    if let Err(error) = sink_call(sink.unsubscribe(&channel), sink_timeout).await {
+                        outcome = Err(SessionStoreError::Request {
+                            reason: format!("unsubscribe failed: {error}"),
+                        });
+                        after = AfterCommand::Reconnect;
                     }
                 }
             }
-            AfterCommand::Continue
+            if let Some(ack) = ack {
+                let _ = ack.send(outcome);
+            }
+            after
         }
     }
 }

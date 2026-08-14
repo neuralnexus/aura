@@ -15,6 +15,7 @@ pub mod fallback_tool_parser;
 pub mod fallback_tool_stream;
 pub mod hitl;
 pub mod inactivity;
+pub mod investigation;
 pub mod logging;
 pub mod mcp;
 pub mod mcp_dynamic;
@@ -44,6 +45,7 @@ pub(crate) mod string_utils;
 pub mod tool_call_observer;
 pub mod tool_error_detection;
 pub mod tool_event_broker;
+mod tool_evidence;
 pub mod tool_wrapper;
 pub mod tools;
 pub mod turn_nudge;
@@ -92,8 +94,9 @@ pub type AuraToolCall = provider_agent::ToolCall;
 pub type AuraToolResult = provider_agent::ToolResult;
 
 pub use approval_event_broker::{
-    ApprovalEventBroker, ApprovalLifecycleEvent, subscribe as approval_event_subscribe,
-    unsubscribe as approval_event_unsubscribe,
+    ApprovalEventBroker, ApprovalLifecycleEvent, ApprovalLifecycleSink,
+    register_durable_sink as approval_event_register_durable_sink,
+    subscribe as approval_event_subscribe, unsubscribe as approval_event_unsubscribe,
 };
 pub use mcp::McpManager;
 pub use mcp_progress::ProgressEnabledHandler;
@@ -119,9 +122,10 @@ pub use tool_event_broker::{
     publish_tool_usage, push_tool_call_id, subscribe as tool_event_subscribe, tool_usage_subscribe,
     tool_usage_unsubscribe, unsubscribe as tool_event_unsubscribe,
 };
+pub use tool_evidence::{ToolEvidenceMarker, parse_tool_evidence_marker};
 pub use tool_wrapper::{
-    ComposedWrapper, ToolCallContext, ToolWrapper, TransformArgsResult, TransformOutputResult,
-    WrappedTool,
+    ComposedWrapper, ToolCallContext, ToolExecutionGate, ToolWrapper, TransformArgsResult,
+    TransformOutputResult, WrappedTool,
 };
 pub use tools::{FilesystemTool, ListDirTool, ReadFileTool, WriteFileTool};
 pub use vector_dynamic::DynamicVectorSearchTool;

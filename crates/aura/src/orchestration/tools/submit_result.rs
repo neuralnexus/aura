@@ -35,6 +35,7 @@ pub struct SubmitResultOutput {
     pub summary: String,
     pub result: String,
     pub confidence: Confidence,
+    pub evidence_ids: Vec<String>,
 }
 
 /// Shared state for capturing a worker's structured result.
@@ -62,6 +63,14 @@ pub struct SubmitResultArgs {
     pub result: String,
     /// Confidence in the result: "high", "medium", or "low".
     pub confidence: String,
+    /// Evidence marker IDs from tool observations supporting the findings.
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SubmitResultError {
+    #[error("evidence_ids must contain at most 100 unique aura evidence IDs")]
+    InvalidEvidenceIds,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,7 +87,7 @@ impl std::fmt::Display for SubmitResultToolOutput {
 impl Tool for SubmitResultTool {
     const NAME: &'static str = "submit_result";
 
-    type Error = std::convert::Infallible;
+    type Error = SubmitResultError;
     type Args = SubmitResultArgs;
     type Output = SubmitResultToolOutput;
 
@@ -87,7 +96,7 @@ impl Tool for SubmitResultTool {
             name: Self::NAME.to_string(),
             description: "Submit your structured result. Call this once when you have \
                 your final answer. Provide a concise summary for the coordinator, \
-                your complete findings, and your confidence level."
+                your complete findings, confidence level, and the exact aura.evidence IDs from supporting tool observations."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -104,14 +113,38 @@ impl Tool for SubmitResultTool {
                         "type": "string",
                         "enum": ["high", "medium", "low"],
                         "description": "Confidence in the result. 'low' if key data was unavailable or ambiguous."
+                    },
+                    "evidence_ids": {
+                        "type": "array",
+                        "maxItems": 100,
+                        "uniqueItems": true,
+                        "items": {
+                            "type": "string",
+                            "pattern": "^ev_[0-9a-fA-F]{32}$"
+                        },
+                        "description": "Exact IDs from [aura.evidence id=...] markers that support this result. Use [] when no tool evidence was used."
                     }
                 },
-                "required": ["summary", "result", "confidence"]
+                "required": ["summary", "result", "confidence", "evidence_ids"]
             }),
         }
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let unique_ids = args
+            .evidence_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>();
+        if args.evidence_ids.len() > 100
+            || unique_ids.len() != args.evidence_ids.len()
+            || args.evidence_ids.iter().any(|id| {
+                id.strip_prefix("ev_").is_none_or(|suffix| {
+                    suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            })
+        {
+            return Err(SubmitResultError::InvalidEvidenceIds);
+        }
         let mut guard = self.decision.lock().await;
         if guard.is_some() {
             tracing::warn!(
@@ -141,6 +174,7 @@ impl Tool for SubmitResultTool {
             summary: args.summary,
             result: args.result,
             confidence,
+            evidence_ids: args.evidence_ids,
         });
 
         Ok(SubmitResultToolOutput {
@@ -164,6 +198,7 @@ mod tests {
                 summary: "Found 42 errors".to_string(),
                 result: "Full analysis...".to_string(),
                 confidence: "high".to_string(),
+                evidence_ids: vec!["ev_019c3fd6ca457ef2a05f7567b6872a13".to_string()],
             })
             .await
             .unwrap();
@@ -175,6 +210,7 @@ mod tests {
         assert_eq!(output.summary, "Found 42 errors");
         assert_eq!(output.result, "Full analysis...");
         assert_eq!(output.confidence, Confidence::High);
+        assert_eq!(output.evidence_ids.len(), 1);
     }
 
     #[tokio::test]
@@ -186,6 +222,7 @@ mod tests {
             summary: "First".to_string(),
             result: "First result".to_string(),
             confidence: "high".to_string(),
+            evidence_ids: Vec::new(),
         })
         .await
         .unwrap();
@@ -195,6 +232,7 @@ mod tests {
                 summary: "Second".to_string(),
                 result: "Second result".to_string(),
                 confidence: "low".to_string(),
+                evidence_ids: Vec::new(),
             })
             .await
             .unwrap();
@@ -203,5 +241,24 @@ mod tests {
         let stored = decision.lock().await;
         let output = stored.as_ref().unwrap();
         assert_eq!(output.summary, "First");
+    }
+
+    #[tokio::test]
+    async fn invalid_evidence_ids_do_not_commit_a_result() {
+        let decision: SubmitResultDecision = Arc::new(Mutex::new(None));
+        let tool = SubmitResultTool::new(decision.clone());
+
+        let error = tool
+            .call(SubmitResultArgs {
+                summary: "Finding".to_string(),
+                result: "Analysis".to_string(),
+                confidence: "high".to_string(),
+                evidence_ids: vec!["invented".to_string()],
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, SubmitResultError::InvalidEvidenceIds));
+        assert!(decision.lock().await.is_none());
     }
 }

@@ -1,6 +1,7 @@
 //! Scratchpad storage: file I/O, path validation, format detection, cleanup.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::fs;
 use tracing::{debug, info, warn};
 
@@ -124,6 +125,24 @@ pub struct ScratchpadStorage {
     /// Boundary for reads (an ancestor of `dir`, or `dir` itself). `validate_path`
     /// permits reads anywhere under this root; writes stay confined to `dir`.
     read_root: PathBuf,
+    cleanup_root: Option<Arc<CleanupRoot>>,
+}
+
+#[derive(Debug)]
+struct CleanupRoot {
+    path: PathBuf,
+    active: Option<std::fs::File>,
+}
+
+impl Drop for CleanupRoot {
+    fn drop(&mut self) {
+        drop(self.active.take());
+        if let Err(error) = std::fs::remove_dir_all(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(%error, path = %self.path.display(), "failed to remove transient scratchpad storage");
+        }
+    }
 }
 
 impl ScratchpadStorage {
@@ -133,10 +152,12 @@ impl ScratchpadStorage {
     pub async fn in_dir(parent: &Path) -> std::io::Result<Self> {
         let dir = parent.join("scratchpad");
         fs::create_dir_all(&dir).await?;
+        set_private_permissions(&dir)?;
         info!("Scratchpad directory created: {}", dir.display());
         Ok(Self {
             read_root: dir.clone(),
             dir,
+            cleanup_root: None,
         })
     }
 
@@ -144,10 +165,35 @@ impl ScratchpadStorage {
     pub async fn with_base_dir(base: &Path, request_id: &str) -> std::io::Result<Self> {
         let dir = base.join(request_id);
         fs::create_dir_all(&dir).await?;
+        set_private_permissions(&dir)?;
         Ok(Self {
             read_root: dir.clone(),
             dir,
+            cleanup_root: None,
         })
+    }
+
+    pub fn with_cleanup_root(mut self, root: PathBuf) -> Self {
+        if self.dir.starts_with(&root) {
+            match super::setup::mark_transient_root_active(&root) {
+                Ok(active) => {
+                    self.cleanup_root = Some(Arc::new(CleanupRoot {
+                        path: root,
+                        active: Some(active),
+                    }));
+                }
+                Err(error) => {
+                    warn!(%error, path = %root.display(), "failed to lock transient scratchpad storage");
+                }
+            }
+        } else {
+            warn!(
+                "Ignoring scratchpad cleanup root {} - not an ancestor of write dir {}",
+                root.display(),
+                self.dir.display()
+            );
+        }
+        self
     }
 
     /// Widen the read boundary to `read_root` (must be an ancestor of `dir`).
@@ -562,6 +608,15 @@ impl ScratchpadStorage {
     }
 }
 
+fn set_private_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Replace path-unsafe characters in a single filename component. The key
 /// comes from untrusted JSON; we keep alphanumerics, `-`, `_`; everything
 /// else (including `/`, `\`, `.`) becomes `_`. An empty result falls back
@@ -629,6 +684,22 @@ mod tests {
         assert_eq!(read_back, "{\n  \"key\": \"value\"\n}");
         assert_eq!(result.line_count, 3);
         assert!(result.companions.is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn scratchpad_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let storage = ScratchpadStorage::in_dir(tmp.path()).await.unwrap();
+        let mode = std::fs::metadata(storage.dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+
+        assert_eq!(mode, 0o700);
     }
 
     #[tokio::test]
@@ -1015,5 +1086,22 @@ mod tests {
 
         storage.cleanup().await;
         assert!(!storage.dir().exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_root_lives_until_last_storage_clone_drops() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("private-run");
+        let storage = ScratchpadStorage::in_dir(&root)
+            .await
+            .unwrap()
+            .with_cleanup_root(root.clone());
+        let clone = storage.clone();
+        assert!(root.exists());
+
+        drop(storage);
+        assert!(root.exists());
+        drop(clone);
+        assert!(!root.exists());
     }
 }

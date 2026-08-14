@@ -12,8 +12,10 @@ use std::sync::Arc;
 
 use a2a_server::{InMemoryTaskStore, TaskStore};
 use async_trait::async_trait;
+use aura::investigation::InvestigationStore;
 use aura::session_store::{
-    ApprovalStore, EventBus, InMemoryApprovalStore, InMemoryEventBus, SessionStoreError,
+    ApprovalStore, EventBus, InMemoryApprovalStore, InMemoryEventBus, InMemoryInvestigationStore,
+    SessionStoreError,
 };
 use aura_config::{SessionStoreBackend, SessionStoreConfig};
 
@@ -35,6 +37,9 @@ pub trait SessionStore: Send + Sync {
 
     /// Allows for cross-instance pub/sub (in-memory SessionStore would be single-instance only).
     fn bus(&self) -> Arc<dyn EventBus>;
+
+    /// Durable investigation projections and timelines.
+    fn investigations(&self) -> Arc<dyn InvestigationStore>;
 
     /// Cheap liveness check.
     async fn ping(&self) -> Result<(), SessionStoreError>;
@@ -65,6 +70,7 @@ pub struct InMemorySessionStore {
     approvals: Arc<InMemoryApprovalStore>,
     tasks: Arc<InMemoryTaskStore>,
     bus: Arc<InMemoryEventBus>,
+    investigations: Arc<InMemoryInvestigationStore>,
 }
 
 impl InMemorySessionStore {
@@ -74,6 +80,7 @@ impl InMemorySessionStore {
             approvals: Arc::new(InMemoryApprovalStore::new()),
             tasks: Arc::new(InMemoryTaskStore::new()),
             bus: Arc::new(InMemoryEventBus::new()),
+            investigations: Arc::new(InMemoryInvestigationStore::new()),
         }
     }
 }
@@ -100,6 +107,10 @@ impl SessionStore for InMemorySessionStore {
 
     fn bus(&self) -> Arc<dyn EventBus> {
         self.bus.clone()
+    }
+
+    fn investigations(&self) -> Arc<dyn InvestigationStore> {
+        self.investigations.clone()
     }
 
     async fn ping(&self) -> Result<(), SessionStoreError> {

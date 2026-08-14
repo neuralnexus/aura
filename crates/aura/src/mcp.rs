@@ -421,6 +421,8 @@ impl McpManager {
             warn!("  - Failed connections: {}", failed_connections);
         }
 
+        manager.validate_unique_tool_names()?;
+
         Ok(manager)
     }
 
@@ -1158,10 +1160,86 @@ impl McpManager {
         map
     }
 
-    /// Execute a tool by name (used by Ollama text-to-tool fallback).
+    pub(crate) fn validate_unique_tool_names(&self) -> Result<(), BuilderError> {
+        let mut owners = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for (transport, tools_by_server) in [
+            ("http_streamable", &self.streamable_tools),
+            ("sse", &self.sse_tools),
+            ("stdio", &self.stdio_tools),
+        ] {
+            for (server, tools) in tools_by_server {
+                for tool in tools {
+                    owners
+                        .entry(tool.name.to_string())
+                        .or_default()
+                        .push(format!("{server} ({transport})"));
+                }
+            }
+        }
+        let reserved = owners
+            .keys()
+            .filter(|name| is_reserved_native_tool_name(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !reserved.is_empty() {
+            return Err(BuilderError::McpInitError(format!(
+                "MCP tool names collide with native AURA tools: {}",
+                reserved.join(", ")
+            )));
+        }
+        let duplicates = owners
+            .into_iter()
+            .filter(|(_, owners)| owners.len() > 1)
+            .map(|(tool, owners)| format!("{tool}: {}", owners.join(", ")))
+            .collect::<Vec<_>>();
+        if duplicates.is_empty() {
+            Ok(())
+        } else {
+            Err(BuilderError::McpInitError(format!(
+                "duplicate MCP tool names are not dispatchable: {}",
+                duplicates.join("; ")
+            )))
+        }
+    }
+
+    pub(crate) fn resolve_tool_adaptor(
+        &self,
+        tool_name: &str,
+    ) -> Option<crate::mcp_dynamic::McpToolAdaptor> {
+        let mut resolved = None;
+        for (tools_by_server, clients) in [
+            (&self.streamable_tools, &self.streamable_clients),
+            (&self.sse_tools, &self.sse_clients),
+            (&self.stdio_tools, &self.stdio_clients),
+        ] {
+            for (server_name, tools) in tools_by_server {
+                let Some(client) = clients.get(server_name) else {
+                    continue;
+                };
+                for tool in tools.iter().filter(|tool| tool.name.as_ref() == tool_name) {
+                    if resolved.is_some() {
+                        warn!(
+                            tool = tool_name,
+                            "refusing ambiguous MCP tool dispatch because multiple servers expose the same name"
+                        );
+                        return None;
+                    }
+                    resolved = Some(crate::mcp_dynamic::McpToolAdaptor::new(
+                        tool.clone(),
+                        server_name.clone(),
+                        Arc::new(client.clone()),
+                    ));
+                }
+            }
+        }
+        resolved
+    }
+
+    /// Execute a tool by name without agent-level wrappers.
     ///
-    /// Called by `FallbackToolExecutor` when it detects tool calls in streamed text.
-    /// Routes to the appropriate MCP transport (HTTP Streamable, SSE, or STDIO).
+    /// This low-level compatibility surface routes to the appropriate MCP
+    /// transport (HTTP Streamable, SSE, or STDIO). Agent execution paths should
+    /// resolve a dynamic adaptor so filters, HITL, and request gates are applied.
     ///
     /// Normal Rig tool execution goes through `Tool::call()` trait implementations;
     /// this method exists specifically for the fallback parsing path.
@@ -1223,6 +1301,24 @@ impl McpManager {
 
         Err(format!("Tool '{}' not found", tool_name))
     }
+}
+
+fn is_reserved_native_tool_name(name: &str) -> bool {
+    crate::scratchpad::is_scratchpad_tool(name)
+        || crate::skill_tool::is_skill_tool(name)
+        || matches!(
+            name,
+            "request_approval"
+                | "wait_for"
+                | "submit_result"
+                | "read_artifact"
+                | "list_prior_runs"
+                | "list_tools"
+                | "inspect_tool_params"
+                | "respond_directly"
+                | "create_plan"
+                | "request_clarification"
+        )
 }
 
 impl Default for McpManager {
@@ -1815,6 +1911,40 @@ mod tests {
         assert_eq!(snapshot[1].status, "connected");
         assert_eq!(snapshot[1].tools_count, 0);
         assert_eq!(snapshot[1].reason, None);
+    }
+
+    #[test]
+    fn duplicate_tool_names_are_rejected_across_transports() {
+        use std::borrow::Cow;
+
+        let tool = rmcp::model::Tool {
+            name: Cow::Borrowed("shared_tool"),
+            title: None,
+            description: None,
+            input_schema: Arc::new(serde_json::Map::new()),
+            output_schema: None,
+            annotations: None,
+            icons: None,
+            meta: None,
+        };
+        let mut manager = McpManager::new();
+        manager
+            .streamable_tools
+            .insert("one".to_string(), vec![tool.clone()]);
+        manager.stdio_tools.insert("two".to_string(), vec![tool]);
+
+        let error = manager.validate_unique_tool_names().unwrap_err();
+        assert!(error.to_string().contains("shared_tool"));
+        assert!(error.to_string().contains("one (http_streamable)"));
+        assert!(error.to_string().contains("two (stdio)"));
+    }
+
+    #[test]
+    fn native_tool_names_are_reserved_from_mcp_discovery() {
+        assert!(is_reserved_native_tool_name("request_approval"));
+        assert!(is_reserved_native_tool_name("wait_for"));
+        assert!(is_reserved_native_tool_name("head"));
+        assert!(!is_reserved_native_tool_name("production_status"));
     }
 
     // ========================================

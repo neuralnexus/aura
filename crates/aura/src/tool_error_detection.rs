@@ -3,6 +3,7 @@
 //! Tool errors appear as prefixed strings from two sources:
 //! - Rig's `ToolError` variants (`ToolCallError:`, `JsonError:`)
 //! - Aura's MCP response handling (`Tool returned an error:` from mcp_response.rs)
+//! - Legacy fallback execution results (`Error:`)
 //!
 //! This module parses them back into structured types for `aura.tool_complete` events.
 
@@ -159,6 +160,8 @@ pub fn detect_tool_error(result_text: &str) -> ToolResultStatus {
     const TOOL_CALL_ERROR: &str = "ToolCallError: ";
     const JSON_ERROR: &str = "JsonError: ";
     const MCP_ERROR: &str = "Tool returned an error: "; // from aura/src/mcp_response.rs
+    const APPROVAL_DENIAL: &str = "Tool call blocked by human approval denial: ";
+    const LEGACY_FALLBACK_ERROR: &str = "Error: ";
 
     if let Some(msg) = result_text.strip_prefix(TOOL_CALL_ERROR) {
         ToolResultStatus::Error(DetectedToolError::ToolCallError(msg.to_string()))
@@ -166,6 +169,10 @@ pub fn detect_tool_error(result_text: &str) -> ToolResultStatus {
         ToolResultStatus::Error(DetectedToolError::JsonError(msg.to_string()))
     } else if let Some(msg) = result_text.strip_prefix(MCP_ERROR) {
         ToolResultStatus::Error(DetectedToolError::McpToolError(msg.to_string()))
+    } else if let Some(msg) = result_text.strip_prefix(APPROVAL_DENIAL) {
+        ToolResultStatus::Error(DetectedToolError::ToolCallError(msg.to_string()))
+    } else if let Some(msg) = result_text.strip_prefix(LEGACY_FALLBACK_ERROR) {
+        ToolResultStatus::Error(DetectedToolError::ToolCallError(msg.to_string()))
     } else {
         ToolResultStatus::Success
     }
@@ -187,6 +194,21 @@ mod tests {
             result.error().unwrap().full_message(),
             "ToolCallError: Connection refused"
         );
+    }
+
+    #[test]
+    fn test_detect_approval_denial() {
+        let result = detect_tool_error(
+            "Tool call blocked by human approval denial: too risky. Do not execute this action.",
+        );
+        assert!(result.is_error());
+    }
+
+    #[test]
+    fn test_detect_legacy_fallback_error() {
+        let result = detect_tool_error("Error: backend unavailable");
+        assert!(result.is_error());
+        assert_eq!(result.error().unwrap().message(), "backend unavailable");
     }
 
     #[test]

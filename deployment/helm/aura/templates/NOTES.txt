@@ -42,3 +42,10 @@ To learn more about the release, try:
 {{- else }}
    - No secrets configured. Set secrets.existingSecret or provide API keys in values.yaml
 {{- end }}
+{{- if eq .Values.sessionStore.backend "redis" }}
+
+5. Redis/Valkey durability requirements:
+   - Set maxmemory-policy=noeviction; eviction can remove active leases, queues, or idempotency mappings.
+   - Enable and monitor durable persistence (AOF and/or appropriately frequent RDB snapshots).
+   - Aura checks required commands at startup but does not require privileged CONFIG access.
+{{- end }}

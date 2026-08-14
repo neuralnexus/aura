@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use clap::Parser;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
@@ -19,6 +20,11 @@ use aura_web_server::a2a::{
     legacy_jsonrpc_router,
 };
 use aura_web_server::handlers;
+use aura_web_server::investigations::{
+    self, InvestigationRuntime, InvestigationService, InvestigationServiceConfig,
+    resolve_agent_selector, validate_investigation_agent_policy,
+    validate_investigation_tool_coverage,
+};
 use aura_web_server::session_store::{SessionStore, build_session_store};
 use aura_web_server::streaming;
 use aura_web_server::types;
@@ -160,6 +166,58 @@ struct Args {
     /// /.well-known/agent-card.json. Disabled by default.
     #[arg(long, env = "AURA_ENABLE_A2A", action = clap::ArgAction::SetTrue)]
     enable_a2a: bool,
+
+    /// Enable the durable alert-triggered investigation API and workers.
+    #[arg(
+        long,
+        env = "AURA_ENABLE_INVESTIGATIONS",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    enable_investigations: bool,
+
+    /// Concurrent background investigation runners per server instance.
+    #[arg(long, env = "AURA_INVESTIGATION_CONCURRENCY", default_value = "2")]
+    investigation_concurrency: usize,
+
+    /// Whole-investigation wall-clock timeout in seconds.
+    #[arg(long, env = "AURA_INVESTIGATION_TIMEOUT_SECS", default_value = "900")]
+    investigation_timeout_secs: u64,
+
+    /// Execution lease duration in seconds. Expired work is marked interrupted,
+    /// never automatically retried because tools may have side effects.
+    #[arg(long, env = "AURA_INVESTIGATION_LEASE_SECS", default_value = "45")]
+    investigation_lease_secs: u64,
+
+    /// Retain a redacted excerpt of inline tool output in evidence records.
+    /// Scratchpad-confined payloads retain only their pointer and raw-content hash.
+    #[arg(
+        long,
+        env = "AURA_INVESTIGATION_PERSIST_TOOL_OUTPUT",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    investigation_persist_tool_output: bool,
+
+    /// Bearer/X-Aura-Api-Key credential required when investigations are enabled.
+    #[arg(long, env = "AURA_INVESTIGATION_API_KEY")]
+    investigation_api_key: Option<String>,
+
+    /// Agent names or aliases eligible for autonomous investigations.
+    #[arg(long, env = "AURA_INVESTIGATION_ALLOWED_AGENTS", value_delimiter = ',')]
+    investigation_allowed_agents: Vec<String>,
+
+    /// Reject investigation agents with MCP tools unless they configure HITL.
+    #[arg(
+        long,
+        env = "AURA_INVESTIGATION_REQUIRE_HITL",
+        default_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    investigation_require_hitl: bool,
 }
 
 /// Resolve the externally-advertised base URL for the A2A agent card.
@@ -177,6 +235,107 @@ fn advertised_base_url(server_url: Option<&str>, host: &str, port: u16) -> Strin
         other => other,
     };
     format!("http://{host}:{port}")
+}
+
+fn investigation_allowed_agents(
+    configs: &[aura_config::Config],
+    requested: &[String],
+    default_agent: Option<&str>,
+) -> Result<HashSet<String>, String> {
+    let mut selectors: Vec<&str> = requested
+        .iter()
+        .map(|agent| agent.trim())
+        .filter(|agent| !agent.is_empty())
+        .collect();
+    if selectors.is_empty() {
+        match (default_agent, configs) {
+            (Some(agent), _) => selectors.push(agent),
+            (None, [config]) => selectors.push(config.agent_id()),
+            (None, _) => {
+                return Err(
+                    "AURA_INVESTIGATION_ALLOWED_AGENTS is required when multiple agents are loaded"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    selectors
+        .into_iter()
+        .map(|selector| {
+            resolve_agent_selector(configs, selector)
+                .map(|config| config.agent_id().to_string())
+                .map_err(|error| error.to_string())
+        })
+        .collect()
+}
+
+struct InvestigationStartupOptions<'a> {
+    enabled: bool,
+    backend: aura_config::SessionStoreBackend,
+    concurrency: usize,
+    timeout_secs: u64,
+    lease_secs: u64,
+    api_key: Option<&'a str>,
+    allowed_agents: &'a [String],
+    require_hitl: bool,
+}
+
+fn validate_investigation_startup(
+    options: &InvestigationStartupOptions<'_>,
+    configs: &[aura_config::Config],
+    default_agent: Option<&str>,
+) -> Result<Option<HashSet<String>>, String> {
+    if !options.enabled {
+        return Ok(None);
+    }
+    if options.backend != aura_config::SessionStoreBackend::Redis {
+        return Err("durable investigations require AURA_SESSION_STORE=redis".to_string());
+    }
+    if !(1..=64).contains(&options.concurrency) {
+        return Err("AURA_INVESTIGATION_CONCURRENCY must be between 1 and 64".to_string());
+    }
+    if !(15..=604_800).contains(&options.timeout_secs)
+        || !(15..=3_600).contains(&options.lease_secs)
+        || options.lease_secs > options.timeout_secs
+    {
+        return Err(
+            "investigation timeout must be 15-604800 seconds and lease duration must be 15-3600 seconds without exceeding the timeout".to_string(),
+        );
+    }
+    match options.api_key {
+        None => {
+            return Err(
+                "AURA_INVESTIGATION_API_KEY is required when investigations are enabled"
+                    .to_string(),
+            );
+        }
+        Some(key)
+            if key.trim() != key
+                || !(32..=512).contains(&key.len())
+                || axum::http::HeaderValue::from_bytes(key.as_bytes()).is_err() =>
+        {
+            return Err(
+                "AURA_INVESTIGATION_API_KEY must be a 32-512 byte HTTP header value without surrounding whitespace"
+                    .to_string(),
+            );
+        }
+        Some(_) => {}
+    }
+    let allowed_agents =
+        investigation_allowed_agents(configs, options.allowed_agents, default_agent)?;
+    for agent_id in &allowed_agents {
+        let config =
+            resolve_agent_selector(configs, agent_id).map_err(|error| error.to_string())?;
+        validate_investigation_agent_policy(
+            &allowed_agents,
+            options.require_hitl,
+            agent_id,
+            &config,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(Some(allowed_agents))
 }
 
 /// Middleware that rejects new requests with 503 when shutdown_token is cancelled.
@@ -295,13 +454,10 @@ async fn main() -> std::io::Result<()> {
 }
 
 async fn run() -> std::io::Result<()> {
-    let args = Args::parse();
-
-    // Load .env from the working directory before resolving config templates, so
-    // {{ env.* }} references work without manual exporting (parity with the
-    // Docker quickstart's `env_file: .env`). Shell exports take precedence; an
-    // absent .env is not an error.
+    // Shell exports take precedence over .env, and CLI arguments take precedence
+    // over both through clap.
     dotenvy::dotenv().ok();
+    let args = Args::parse();
 
     // Initialize logging using shared module
     aura::logging::init_logging(args.debug, args.verbose, "aura_web_server");
@@ -327,24 +483,14 @@ async fn run() -> std::io::Result<()> {
         warn_timeout_relationships(id, config, &args);
     }
 
-    // Validate DEFAULT_AGENT matches a loaded config
-    if let Some(ref default_agent) = args.default_agent {
-        let exists = configs
-            .iter()
-            .any(|c| c.agent.alias.as_deref().unwrap_or(&c.agent.name) == default_agent);
-        if !exists {
-            error!(
-                "DEFAULT_AGENT '{}' does not match any loaded agent name or alias",
-                default_agent
-            );
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "DEFAULT_AGENT '{}' does not match any loaded agent name or alias",
-                    default_agent
-                ),
-            ));
-        }
+    let default_agent = args
+        .default_agent
+        .as_deref()
+        .map(|selector| resolve_agent_selector(&configs, selector))
+        .transpose()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?
+        .map(|config| config.agent_id().to_string());
+    if let Some(default_agent) = &default_agent {
         info!("Default agent: '{}'", default_agent);
     }
 
@@ -365,6 +511,21 @@ async fn run() -> std::io::Result<()> {
             format!("session store configuration error: {e}"),
         )
     })?;
+    let investigation_allowed_agents = validate_investigation_startup(
+        &InvestigationStartupOptions {
+            enabled: args.enable_investigations,
+            backend: session_store_config.backend(),
+            concurrency: args.investigation_concurrency,
+            timeout_secs: args.investigation_timeout_secs,
+            lease_secs: args.investigation_lease_secs,
+            api_key: args.investigation_api_key.as_deref(),
+            allowed_agents: &args.investigation_allowed_agents,
+            require_hitl: args.investigation_require_hitl,
+        },
+        configs_arc.as_ref(),
+        default_agent.as_deref(),
+    )
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let session_store: Arc<dyn SessionStore> = build_session_store(&session_store_config)
         .await
         .map_err(|e| {
@@ -407,6 +568,40 @@ async fn run() -> std::io::Result<()> {
         }
     }
 
+    let pending_approvals =
+        aura::hitl::PendingApprovals::with_backend(session_store.approvals(), session_store.bus());
+    let investigations = if args.enable_investigations {
+        let allowed_agents = investigation_allowed_agents
+            .expect("enabled investigation startup validation returns an allowlist");
+        let runtime = InvestigationRuntime {
+            configs: configs_arc.clone(),
+            default_agent: default_agent.clone(),
+            pending_approvals: pending_approvals.clone(),
+            hitl_webhook_hmac: ingress_hmac.clone(),
+            shutdown_token: shutdown_token.clone(),
+            stream_shutdown_token: stream_shutdown_token.clone(),
+            active_requests: active_requests.clone(),
+        };
+        let service = Arc::new(InvestigationService::new(
+            session_store.investigations(),
+            session_store.bus(),
+            Some(runtime),
+            InvestigationServiceConfig {
+                concurrency: args.investigation_concurrency,
+                timeout: std::time::Duration::from_secs(args.investigation_timeout_secs),
+                lease_duration: std::time::Duration::from_secs(args.investigation_lease_secs),
+                persist_tool_output: args.investigation_persist_tool_output,
+                api_key: args.investigation_api_key.clone(),
+                allowed_agents: allowed_agents.clone(),
+                require_hitl: args.investigation_require_hitl,
+                ..InvestigationServiceConfig::default()
+            },
+        ));
+        Some(service)
+    } else {
+        None
+    };
+
     let app_state = Arc::new(AppState {
         configs: configs_arc,
         tool_result_mode: args.tool_result_mode,
@@ -421,14 +616,12 @@ async fn run() -> std::io::Result<()> {
         shutdown_token: shutdown_token.clone(),
         stream_shutdown_token: stream_shutdown_token.clone(),
         active_requests: active_requests.clone(),
-        default_agent: args.default_agent.clone(),
+        default_agent,
         additional_tools: Arc::new(Vec::new),
-        pending_approvals: aura::hitl::PendingApprovals::with_backend(
-            session_store.approvals(),
-            session_store.bus(),
-        ),
+        pending_approvals,
         hitl_webhook_hmac: ingress_hmac.clone(),
         session_store: session_store.clone(),
+        investigations: investigations.clone(),
     });
 
     info!(
@@ -438,13 +631,22 @@ async fn run() -> std::io::Result<()> {
 
     let app = Router::new()
         .route("/health", get(handlers::health))
+        .route("/ready", get(handlers::readiness))
         .route("/aura/info", get(handlers::info))
         .route("/v1/models", get(handlers::list_models))
         .route("/v1/chat/completions", post(handlers::chat_completions))
         .route(
             "/v1/approvals/{decision_id}",
             post(handlers::resolve_approval),
-        )
+        );
+
+    let app = if let Some(service) = &investigations {
+        app.merge(investigations::router(service))
+    } else {
+        app
+    };
+
+    let app = app
         .layer(axum::extract::Extension(handlers::IngressHmac(
             ingress_hmac,
         )))
@@ -494,6 +696,41 @@ async fn run() -> std::io::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(format!("{}:{}", args.host, args.port)).await?;
 
+    if let Some(service) = &investigations {
+        if service.requires_hitl() {
+            for agent_id in service.allowed_agents() {
+                let config = resolve_agent_selector(app_state.configs.as_ref(), agent_id)
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                if let Some(mcp) = &config.mcp {
+                    let manager = aura::McpManager::initialize_from_config(mcp)
+                        .await
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    let unavailable: Vec<String> = manager
+                        .server_status_snapshot()
+                        .into_iter()
+                        .filter(|server| server.status != "connected")
+                        .map(|server| server.server_name)
+                        .collect();
+                    if !unavailable.is_empty() {
+                        return Err(std::io::Error::other(format!(
+                            "cannot verify HITL coverage for agent '{agent_id}'; MCP discovery failed for: {}",
+                            unavailable.join(", ")
+                        )));
+                    }
+                    let tool_names = manager.get_available_tool_names();
+                    validate_investigation_tool_coverage(true, agent_id, &config, &tool_names)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                }
+            }
+        }
+        service.start();
+        info!(
+            concurrency = args.investigation_concurrency,
+            timeout_secs = args.investigation_timeout_secs,
+            "Durable investigation control plane enabled"
+        );
+    }
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     use tokio::signal::unix::{SignalKind, signal};
@@ -502,6 +739,7 @@ async fn run() -> std::io::Result<()> {
         let shutdown_token = shutdown_token.clone();
         let stream_shutdown_token = stream_shutdown_token.clone();
         let active_requests = active_requests.clone();
+        let investigations = investigations.clone();
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
@@ -531,6 +769,19 @@ async fn run() -> std::io::Result<()> {
             // Phase 2: terminate remaining streams ([DONE] → MCP cleanup)
             stream_shutdown_token.cancel();
 
+            if let Some(service) = investigations {
+                let cleanup_timeout = std::time::Duration::from_secs(10);
+                if tokio::time::timeout(cleanup_timeout, service.wait_for_runner_cleanup())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        timeout_secs = cleanup_timeout.as_secs(),
+                        "investigation runner cleanup did not finish before shutdown"
+                    );
+                }
+            }
+
             let _ = shutdown_tx.send(());
         }
     });
@@ -545,6 +796,32 @@ async fn run() -> std::io::Result<()> {
 #[cfg(test)]
 mod timeout_warning_tests {
     use super::*;
+
+    const TEST_INVESTIGATION_API_KEY: &str = "test-investigation-api-key-32bytes";
+
+    fn investigation_config(alias: &str) -> aura_config::Config {
+        let mut config = aura_config::Config::default();
+        config.agent.name = format!("{alias}-name");
+        config.agent.alias = Some(alias.to_string());
+        config
+    }
+
+    fn startup_options<'a>(
+        backend: aura_config::SessionStoreBackend,
+        api_key: Option<&'a str>,
+        allowed_agents: &'a [String],
+    ) -> InvestigationStartupOptions<'a> {
+        InvestigationStartupOptions {
+            enabled: true,
+            backend,
+            concurrency: 1,
+            timeout_secs: 60,
+            lease_secs: 30,
+            api_key,
+            allowed_agents,
+            require_hitl: true,
+        }
+    }
 
     #[test]
     fn per_call_vs_streaming_boundaries() {
@@ -577,5 +854,170 @@ mod timeout_warning_tests {
         assert!(server_inactivity_vs_orchestration_warning(30).is_some());
         assert!(server_inactivity_vs_orchestration_warning(1).is_some());
         assert!(server_inactivity_vs_orchestration_warning(0).is_none());
+    }
+
+    #[test]
+    fn investigation_args_parse_allowlist_and_hitl_override() {
+        let args = Args::try_parse_from([
+            "aura-web-server",
+            "--investigation-allowed-agents",
+            "sre, database",
+            "--investigation-require-hitl",
+            "false",
+        ])
+        .unwrap();
+        assert_eq!(args.investigation_allowed_agents, ["sre", " database"]);
+        assert!(!args.investigation_require_hitl);
+    }
+
+    #[test]
+    fn investigation_allowlist_resolves_to_canonical_agent_ids() {
+        let mut sre = aura_config::Config::default();
+        sre.agent.name = "sre-investigator".to_string();
+        sre.agent.alias = Some("sre".to_string());
+        let mut database = aura_config::Config::default();
+        database.agent.name = "database-investigator".to_string();
+        database.agent.alias = Some("database".to_string());
+        let configs = vec![sre, database];
+
+        let allowed =
+            investigation_allowed_agents(&configs, &[" sre-investigator ".to_string()], None)
+                .unwrap();
+        assert_eq!(allowed, HashSet::from(["sre".to_string()]));
+        assert!(investigation_allowed_agents(&configs, &[], None).is_err());
+
+        let mut duplicate_a = aura_config::Config::default();
+        duplicate_a.agent.name = "duplicate".to_string();
+        duplicate_a.agent.alias = Some("duplicate-a".to_string());
+        let mut duplicate_b = aura_config::Config::default();
+        duplicate_b.agent.name = "duplicate".to_string();
+        duplicate_b.agent.alias = Some("duplicate-b".to_string());
+        let duplicates = vec![duplicate_a, duplicate_b];
+        assert!(
+            investigation_allowed_agents(&duplicates, &["duplicate".to_string()], None).is_err()
+        );
+        assert_eq!(
+            investigation_allowed_agents(&duplicates, &["duplicate-a".to_string()], None).unwrap(),
+            HashSet::from(["duplicate-a".to_string()])
+        );
+    }
+
+    #[test]
+    fn investigation_startup_requires_redis_and_a_nonblank_api_key() {
+        let configs = vec![investigation_config("sre")];
+        let memory = startup_options(
+            aura_config::SessionStoreBackend::Memory,
+            Some(TEST_INVESTIGATION_API_KEY),
+            &[],
+        );
+        assert!(
+            validate_investigation_startup(&memory, &configs, None)
+                .unwrap_err()
+                .contains("AURA_SESSION_STORE=redis")
+        );
+
+        for api_key in [None, Some(""), Some("   "), Some("too-short")] {
+            let options = startup_options(aura_config::SessionStoreBackend::Redis, api_key, &[]);
+            assert!(validate_investigation_startup(&options, &configs, None).is_err());
+        }
+    }
+
+    #[test]
+    fn investigation_startup_bounds_worker_resources() {
+        let configs = vec![investigation_config("sre")];
+        let mut options = startup_options(
+            aura_config::SessionStoreBackend::Redis,
+            Some(TEST_INVESTIGATION_API_KEY),
+            &[],
+        );
+
+        options.concurrency = 65;
+        assert!(validate_investigation_startup(&options, &configs, None).is_err());
+        options.concurrency = 1;
+        options.timeout_secs = 604_801;
+        assert!(validate_investigation_startup(&options, &configs, None).is_err());
+        options.timeout_secs = 60;
+        options.lease_secs = 61;
+        assert!(validate_investigation_startup(&options, &configs, None).is_err());
+    }
+
+    #[test]
+    fn investigation_startup_resolves_only_explicitly_eligible_agents() {
+        let configs = vec![
+            investigation_config("sre"),
+            investigation_config("database"),
+        ];
+        let no_allowlist = startup_options(
+            aura_config::SessionStoreBackend::Redis,
+            Some(TEST_INVESTIGATION_API_KEY),
+            &[],
+        );
+        assert!(validate_investigation_startup(&no_allowlist, &configs, None).is_err());
+        assert_eq!(
+            validate_investigation_startup(&no_allowlist, &configs, Some("sre"))
+                .unwrap()
+                .unwrap(),
+            HashSet::from(["sre".to_string()])
+        );
+
+        let unknown = ["unknown".to_string()];
+        let unknown_options = startup_options(
+            aura_config::SessionStoreBackend::Redis,
+            Some(TEST_INVESTIGATION_API_KEY),
+            &unknown,
+        );
+        assert!(validate_investigation_startup(&unknown_options, &configs, None).is_err());
+    }
+
+    #[test]
+    fn investigation_startup_enforces_hitl_policy_for_mcp_agents() {
+        let mut config = investigation_config("sre");
+        let mut mcp = aura_config::McpConfig::default();
+        mcp.servers.insert(
+            "production".to_string(),
+            aura_config::McpServerConfig::Stdio {
+                cmd: vec!["production-tool".to_string()],
+                args: Vec::new(),
+                env: std::collections::HashMap::new(),
+                description: None,
+                scratchpad: std::collections::HashMap::new(),
+            },
+        );
+        config.mcp = Some(mcp);
+        let mut options = startup_options(
+            aura_config::SessionStoreBackend::Redis,
+            Some(TEST_INVESTIGATION_API_KEY),
+            &[],
+        );
+        assert!(validate_investigation_startup(&options, &[config.clone()], None).is_err());
+
+        config.hitl = Some(aura_config::HitlConfig {
+            require_approval: vec![aura_config::GlobPattern::new("*").unwrap()],
+            route: aura_config::DecisionRouteConfig::Conversational { timeout_secs: 30 },
+        });
+        assert!(
+            validate_investigation_startup(&options, &[config.clone()], None)
+                .unwrap()
+                .is_some()
+        );
+
+        config.hitl = None;
+        options.require_hitl = false;
+        assert!(
+            validate_investigation_startup(&options, &[config], None)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn disabled_investigations_skip_investigation_only_requirements() {
+        let configs = vec![investigation_config("sre")];
+        let mut options = startup_options(aura_config::SessionStoreBackend::Memory, None, &[]);
+        options.enabled = false;
+        assert_eq!(
+            validate_investigation_startup(&options, &configs, None).unwrap(),
+            None
+        );
     }
 }

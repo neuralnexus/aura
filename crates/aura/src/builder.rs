@@ -120,8 +120,8 @@ pub(crate) fn scratchpad_usage_event(
 ///
 /// 2. **Fallback (Ollama)**: When `fallback_tool_parsing` is enabled, the stream
 ///    is wrapped with `FallbackToolExecutor`. It buffers text, detects tool call
-///    patterns (JSON/XML), and executes via `McpManager::execute_fallback_tool()`.
-///    This bypasses Rig's tool infrastructure entirely.
+///    patterns (JSON/XML), and invokes the resolved dynamic MCP adaptor through
+///    the same wrapper chain as native Rig tool calls.
 pub struct Agent {
     pub(crate) inner: ProviderAgent,
     pub(crate) model: String,
@@ -134,6 +134,8 @@ pub struct Agent {
     /// Cached tool names for fallback parsing (avoids recomputing on each stream).
     /// Only populated when `fallback_tool_parsing` is enabled.
     pub(crate) fallback_tool_names: Vec<String>,
+    pub(crate) fallback_tool_wrapper: Option<Arc<dyn crate::tool_wrapper::ToolWrapper>>,
+    pub(crate) fallback_tool_context_factory: Option<crate::config::ToolContextFactory>,
     /// Configured context window size in tokens (from LLM TOML config).
     /// Used for usage percentage reporting in streaming events.
     pub(crate) context_window: Option<u64>,
@@ -206,12 +208,15 @@ impl Agent {
                 "Scratchpad enabled but [agent.llm].context_window is not set".into()
             },
         )? as usize;
-        let memory_dir = config
-            .effective_memory_dir()
-            .map(str::to_owned)
-            .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
-                "Scratchpad enabled but `memory_dir` is not set".into()
-            })?;
+        let storage_dir = if config.private_scratchpad_storage {
+            scratchpad::private_transient_root("single-agent")?
+        } else {
+            std::path::PathBuf::from(config.effective_memory_dir().ok_or_else(
+                || -> Box<dyn std::error::Error + Send + Sync> {
+                    "Scratchpad enabled but `memory_dir` is not set".into()
+                },
+            )?)
+        };
 
         let (provider, model) = config.llm.model_info();
         let token_counter = scratchpad::token_counter_for_provider(provider, model);
@@ -238,8 +243,11 @@ impl Agent {
 
         let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
             sp_cfg: &sp_cfg,
-            storage_dir: std::path::Path::new(&memory_dir),
+            storage_dir: &storage_dir,
             read_root: None,
+            cleanup_root: config
+                .private_scratchpad_storage
+                .then_some(storage_dir.as_path()),
             scratchpad_tool_map,
             context_window,
             initial_used,
@@ -322,13 +330,17 @@ impl Agent {
                     .map(crate::config::SessionId::new),
             };
             let request_id = config_owned.request_id.clone().unwrap_or_default();
-            let gate: Arc<dyn crate::tool_wrapper::ToolWrapper> =
-                Arc::new(crate::hitl::HitlApprovalWrapper::new(
-                    hitl.patterns.clone(),
-                    hitl.route.clone(),
-                    scope.clone(),
-                    request_id.clone(),
-                ));
+            let gate = crate::hitl::HitlApprovalWrapper::new(
+                hitl.patterns.clone(),
+                hitl.route.clone(),
+                scope.clone(),
+                request_id.clone(),
+            );
+            let gate: Arc<dyn crate::tool_wrapper::ToolWrapper> = if hitl.strict_tool_matching() {
+                Arc::new(gate.with_strict_tool_matching())
+            } else {
+                Arc::new(gate)
+            };
             config_owned.tool_wrapper = Some(match config_owned.tool_wrapper.take() {
                 Some(existing) => Arc::new(crate::tool_wrapper::ComposedWrapper::new(vec![
                     gate, existing,
@@ -383,6 +395,27 @@ impl Agent {
             );
         }
 
+        if !config_owned.orchestration_enabled()
+            && let Some(gate) = config_owned.tool_execution_gate.clone()
+        {
+            let gate: Arc<dyn crate::tool_wrapper::ToolWrapper> =
+                Arc::new(crate::tool_wrapper::ExecutionGateWrapper::new(gate));
+            config_owned.tool_wrapper = Some(match config_owned.tool_wrapper.take() {
+                Some(existing) => Arc::new(crate::tool_wrapper::ComposedWrapper::new(vec![
+                    existing, gate,
+                ])),
+                None => gate,
+            });
+        }
+
+        if !config_owned.orchestration_enabled() && config_owned.emit_tool_evidence_markers {
+            config_owned.tool_wrapper = Some(Arc::new(
+                crate::tool_evidence::ToolEvidenceMarkerWrapper::new(
+                    config_owned.tool_wrapper.take(),
+                ),
+            ));
+        }
+
         let config = &config_owned;
         if scratchpad_bonus > 0 {
             tracing::info!(
@@ -401,7 +434,11 @@ impl Agent {
         let fallback_tool_names = if fallback_tool_parsing {
             match &mcp_manager {
                 Some(mgr) => {
-                    let names = mgr.get_available_tool_names();
+                    let names: Vec<_> = mgr
+                        .get_available_tool_names()
+                        .into_iter()
+                        .filter(|name| config.tool_matches_filter(name))
+                        .collect();
                     if names.is_empty() {
                         tracing::warn!(
                             "fallback_tool_parsing enabled but no MCP tools discovered - \
@@ -779,6 +816,8 @@ impl Agent {
             mcp_manager,
             fallback_tool_parsing,
             fallback_tool_names,
+            fallback_tool_wrapper: config.tool_wrapper.clone(),
+            fallback_tool_context_factory: config.tool_context_factory.clone(),
             context_window: config.llm.context_window(),
             scratchpad_budget: agent_scratchpad_budget,
             client_tool_names,
@@ -839,6 +878,7 @@ impl Agent {
 
         // Add HTTP streamable tools using dynamic adaptors
         if let Some(mcp_manager) = mcp_manager.as_deref() {
+            mcp_manager.validate_unique_tool_names()?;
             for (server_name, client) in &mcp_manager.streamable_clients {
                 if let Some(server_tools) = mcp_manager.streamable_tools.get(server_name) {
                     let filtered_tools: Vec<_> = server_tools
@@ -1066,6 +1106,11 @@ impl Agent {
         // Add additional custom tools (e.g., CLI local tools in standalone mode)
         if !additional_tools.is_empty() {
             tracing::info!("Adding {} additional custom tools", additional_tools.len());
+            let additional_tools = if config.emit_tool_evidence_markers {
+                crate::tool_evidence::mark_dynamic_tools(additional_tools)
+            } else {
+                additional_tools
+            };
             builder_state = builder_state.add_tools_dyn(additional_tools);
         }
 
@@ -1305,9 +1350,11 @@ impl Agent {
 
         // Wrap stream with fallback executor (requires MCP manager for tool execution)
         if let Some(mcp_manager) = self.mcp_manager.clone() {
-            let executor = crate::fallback_tool_stream::FallbackToolExecutor::new(
+            let executor = crate::fallback_tool_stream::FallbackToolExecutor::with_wrapper(
                 mcp_manager,
                 self.fallback_tool_names.clone(),
+                self.fallback_tool_wrapper.clone(),
+                self.fallback_tool_context_factory.clone(),
             );
             return executor.wrap_stream(Box::pin(stream));
         }

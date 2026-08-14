@@ -27,6 +27,9 @@ pub use setup::{
     ScratchpadBuild, ScratchpadBuildInputs, build_scratchpad, count_mcp_tool_schema_tokens,
     estimate_scratchpad_overhead,
 };
+pub(crate) use setup::{
+    mark_transient_root_active, private_transient_root, private_transient_run_root,
+};
 pub use storage::ScratchpadStorage;
 pub use tools::{
     GetInTool, GrepTool, HeadTool, ItemSchemaTool, IterateOverTool, ReadTool, SchemaTool,

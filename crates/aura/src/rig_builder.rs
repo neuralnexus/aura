@@ -21,6 +21,11 @@ pub struct RigBuilder {
     config: Config,
     pending_approvals: PendingApprovals,
     hitl_hmac: Option<crate::hitl::WebhookHmac>,
+    tool_execution_gate: Option<Arc<dyn crate::tool_wrapper::ToolExecutionGate>>,
+    suppress_orchestration_persistence: bool,
+    private_scratchpad_storage: bool,
+    emit_tool_evidence_markers: bool,
+    strict_hitl: bool,
 }
 
 impl RigBuilder {
@@ -29,6 +34,11 @@ impl RigBuilder {
             config,
             pending_approvals,
             hitl_hmac: None,
+            tool_execution_gate: None,
+            suppress_orchestration_persistence: false,
+            private_scratchpad_storage: false,
+            emit_tool_evidence_markers: false,
+            strict_hitl: false,
         }
     }
 
@@ -36,6 +46,44 @@ impl RigBuilder {
     #[must_use]
     pub fn with_hitl_hmac(mut self, hmac: Option<crate::hitl::WebhookHmac>) -> Self {
         self.hitl_hmac = hmac;
+        self
+    }
+
+    /// Install request-scoped authorization checked before every MCP tool call.
+    #[must_use]
+    pub fn with_tool_execution_gate(
+        mut self,
+        gate: Arc<dyn crate::tool_wrapper::ToolExecutionGate>,
+    ) -> Self {
+        self.tool_execution_gate = Some(gate);
+        self
+    }
+
+    #[must_use]
+    pub fn suppress_orchestration_persistence(mut self) -> Self {
+        self.suppress_orchestration_persistence = true;
+        self.private_scratchpad_storage = true;
+        self
+    }
+
+    /// Keep scratchpad payloads in request-lifecycle transient storage.
+    #[must_use]
+    pub fn with_private_scratchpad_storage(mut self) -> Self {
+        self.private_scratchpad_storage = true;
+        self
+    }
+
+    /// Append stable evidence metadata to final model-visible tool results.
+    #[must_use]
+    pub fn with_tool_evidence_markers(mut self) -> Self {
+        self.emit_tool_evidence_markers = true;
+        self
+    }
+
+    /// Reject tool calls that do not match a configured HITL approval pattern.
+    #[must_use]
+    pub fn with_strict_hitl(mut self) -> Self {
+        self.strict_hitl = true;
         self
     }
 
@@ -82,15 +130,24 @@ impl RigBuilder {
             mcp: self.config.mcp.clone(),
             tools: self.config.tools.clone(),
             memory_dir: self.config.memory_dir.clone(),
+            suppress_orchestration_persistence: self.suppress_orchestration_persistence,
+            private_scratchpad_storage: self.private_scratchpad_storage,
+            emit_tool_evidence_markers: self.emit_tool_evidence_markers,
             orchestration: self.config.orchestration.clone(),
             hitl: self.config.hitl.as_ref().map(|cfg| {
-                crate::hitl::HitlRuntime::from_config(
+                let runtime = crate::hitl::HitlRuntime::from_config(
                     cfg,
                     &self.pending_approvals,
                     self.hitl_hmac.as_ref(),
                     req_headers,
-                )
+                );
+                if self.strict_hitl {
+                    runtime.with_strict_tool_matching()
+                } else {
+                    runtime
+                }
             }),
+            tool_execution_gate: self.tool_execution_gate.clone(),
             ..Default::default()
         }
     }
@@ -606,6 +663,57 @@ model = "gpt-4o"
         let loaded = load_config_from_str(config).expect("should parse");
         let built = RigBuilder::new(loaded, PendingApprovals::new()).get_agent_config();
         assert_eq!(built.effective_memory_dir(), None);
+    }
+
+    #[test]
+    fn orchestration_persistence_suppression_reaches_runtime_config() {
+        let built = RigBuilder::new(Config::default(), PendingApprovals::new())
+            .suppress_orchestration_persistence()
+            .get_agent_config();
+
+        assert!(built.suppress_orchestration_persistence);
+        assert!(built.private_scratchpad_storage);
+    }
+
+    #[test]
+    fn tool_evidence_markers_are_explicitly_opted_in() {
+        let default =
+            RigBuilder::new(Config::default(), PendingApprovals::new()).get_agent_config();
+        let enabled = RigBuilder::new(Config::default(), PendingApprovals::new())
+            .with_tool_evidence_markers()
+            .get_agent_config();
+
+        assert!(!default.emit_tool_evidence_markers);
+        assert!(enabled.emit_tool_evidence_markers);
+    }
+
+    #[test]
+    fn strict_hitl_is_explicitly_opted_in() {
+        let config = r#"
+[agent]
+name = "Test"
+system_prompt = "Test"
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+
+[hitl]
+require_approval = ["kubectl_*"]
+
+[hitl.route]
+mode = "conversational"
+timeout_secs = 30
+"#;
+        let loaded = load_config_from_str(config).expect("should parse");
+        let default = RigBuilder::new(loaded.clone(), PendingApprovals::new()).get_agent_config();
+        let enabled = RigBuilder::new(loaded, PendingApprovals::new())
+            .with_strict_hitl()
+            .get_agent_config();
+
+        assert!(!default.hitl.unwrap().strict_tool_matching());
+        assert!(enabled.hitl.unwrap().strict_tool_matching());
     }
 
     // -----------------------------------------------------------------------

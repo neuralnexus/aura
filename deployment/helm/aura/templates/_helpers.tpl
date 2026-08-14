@@ -118,7 +118,14 @@ are included. The layout here mirrors the TOML file structure.
 */}}
 {{- define "aura.toml.renderConfig" -}}
 {{- $cfg := .Values.config -}}
-{{- range $section := list "llm" "agent" "vector_stores" "mcp" "tools" "orchestration" "orchestrator" "workers" -}}
+{{- $agent := deepCopy ($cfg.agent | default dict) -}}
+{{- if not (empty $cfg.llm) -}}
+{{- $_ := set $agent "llm" $cfg.llm -}}
+{{- end -}}
+{{- if not (empty $agent) -}}
+{{- include "aura.toml.section" (dict "name" "agent" "val" $agent) }}
+{{ end -}}
+{{- range $section := list "vector_stores" "mcp" "tools" "hitl" "orchestration" -}}
 {{- $val := index $cfg $section | default dict -}}
 {{- if not (empty $val) -}}
 {{- include "aura.toml.section" (dict "name" $section "val" $val) }}
