@@ -23,25 +23,27 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
 tracing = "0.1"
+thiserror = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 env_logger = "0.11"
-uuid = { version = "1.0", features = ["v4"] }
+uuid = { version = "1.0", features = ["v4", "v7"] }
 chrono = "0.4"
 async-trait = "0.1.89"
 base64 = { workspace = true }
+subtle = "2.6"
 
 a2a = { package = "a2a-lf", git = "https://github.com/a2aproject/a2a-rs.git", tag = "a2a-server-lf-v0.3.1" }
 a2a-server = { package = "a2a-server-lf", git = "https://github.com/a2aproject/a2a-rs.git", tag = "a2a-server-lf-v0.3.1" }
 
-redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager", "script", "keep-alive"], optional = true }
+redis = { version = "0.32", default-features = false, features = ["tokio-rustls-comp", "connection-manager", "script", "keep-alive"], optional = true }
 
 [features]
-default = ["otel"]
+default = ["otel", "session-store-redis"]
 otel = ["aura/otel", "dep:tracing-opentelemetry", "dep:opentelemetry"]
 
-# Redis/Valkey session-store backend (`AURA_SESSION_STORE=redis`).
-# The in-memory backend is always compiled; this only gates the Redis client.
+# Redis/Valkey session-store backend (`AURA_SESSION_STORE=redis`). Included in
+# production builds; the feature remains explicit for minimal embedders.
 session-store-redis = ["dep:redis"]
 
 # Integration test feature flags

@@ -23,6 +23,7 @@ tracing = { workspace = true }
 # Environment variables
 dotenvy = { workspace = true }
 regex = { workspace = true }
+url = "2"
 
 # Glob matching for HITL tool-name patterns
 globset = "0.4"

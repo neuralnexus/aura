@@ -69,13 +69,12 @@ impl CallOutcome {
     /// Classify from a prefixed tool-output string (reverse of `into_prefixed_string`).
     /// Used at the WrappedTool boundary where only a String is available.
     pub fn classify_from_output(output: &str) -> Self {
-        if let Some(msg) = output.strip_prefix(MCP_ERROR_PREFIX) {
-            Self::GeneralToolError {
-                content: msg.to_string(),
+        match crate::detect_tool_error(output) {
+            crate::ToolResultStatus::Success => Self::Success(output.to_string()),
+            crate::ToolResultStatus::Error(error) => Self::GeneralToolError {
+                content: error.message().to_string(),
                 code: None,
-            }
-        } else {
-            Self::Success(output.to_string())
+            },
         }
     }
 
@@ -746,6 +745,13 @@ mod tests {
         let outcome = CallOutcome::classify_from_output("Tool returned an error: 503");
         assert!(outcome.is_error());
         assert_eq!(outcome.content(), "503");
+    }
+
+    #[test]
+    fn test_classify_from_output_canonical_rig_error() {
+        let outcome = CallOutcome::classify_from_output("ToolCallError: backend unavailable");
+        assert!(outcome.is_error());
+        assert_eq!(outcome.content(), "backend unavailable");
     }
 
     #[test]

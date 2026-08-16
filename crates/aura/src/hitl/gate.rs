@@ -1,9 +1,8 @@
-//! The config-gate surface: a [`ToolWrapper`] that gates tool calls whose name
-//! matches a configured glob behind the deployment's [`DecisionRoute`].
+//! The config-gate surface: a [`ToolWrapper`] that enforces the configured
+//! approval-pattern policy through the deployment's [`DecisionRoute`].
 //!
-//! Composed first in the wrapper chain. `request_approval` (the agent-callable
-//! surface) is excluded from glob matching so the gate never gates the approval
-//! tool itself.
+//! Composed first in the MCP wrapper chain. The native `request_approval` tool
+//! is registered separately and never enters this wrapper.
 
 use std::sync::Arc;
 
@@ -17,7 +16,7 @@ use super::protocol::{ApprovalItem, ApprovalRequest, PROTOCOL_VERSION};
 use super::route::{ApprovalError, DecisionRoute};
 use crate::tool_wrapper::{PreCallOutcome, ToolCallContext, ToolWrapper};
 
-/// Gates matching tool calls behind an approval decision.
+/// Enforces configured approval patterns for tool calls.
 pub struct HitlApprovalWrapper {
     /// Compiled globs whose match raises a [`ApprovalOrigin::ConfigGate`].
     ///
@@ -30,6 +29,7 @@ pub struct HitlApprovalWrapper {
     scope: AgentScope,
     /// Global request id, for SSE event routing.
     request_id: String,
+    strict_tool_matching: bool,
 }
 
 impl HitlApprovalWrapper {
@@ -45,17 +45,20 @@ impl HitlApprovalWrapper {
             route,
             scope,
             request_id,
+            strict_tool_matching: false,
         }
     }
 
-    /// First configured glob that matches `tool_name`, never gating the
-    /// approval tool itself ("request_approval" == RequestApprovalTool::NAME).
-    /// Any match gates the call; the returned pattern is only the reported
-    /// `origin.matched_pattern`, so pattern order has no effect on gating.
+    #[must_use]
+    pub fn with_strict_tool_matching(mut self) -> Self {
+        self.strict_tool_matching = true;
+        self
+    }
+
+    /// First configured glob that matches `tool_name`. Any match gates the
+    /// call; the returned pattern is only the reported origin, so pattern
+    /// order has no effect on gating.
     fn matched_pattern(&self, tool_name: &str) -> Option<&str> {
-        if tool_name == "request_approval" {
-            return None;
-        }
         self.patterns
             .iter()
             .find(|p| p.matches(tool_name))
@@ -71,6 +74,15 @@ impl ToolWrapper for HitlApprovalWrapper {
         ctx: &ToolCallContext,
     ) -> Result<PreCallOutcome, ToolError> {
         let Some(matched) = self.matched_pattern(&ctx.tool_name) else {
+            if self.strict_tool_matching {
+                return Err(ToolError::ToolCallError(
+                    format!(
+                        "tool call blocked: '{}' does not match a configured HITL approval pattern",
+                        ctx.tool_name
+                    )
+                    .into(),
+                ));
+            }
             return Ok(PreCallOutcome::Proceed);
         };
         let request = ApprovalRequest {
@@ -130,7 +142,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matched_pattern_selects_first_matching_glob_and_excludes_approval_tool() {
+    fn matched_pattern_selects_first_matching_glob() {
         let wrapper = HitlApprovalWrapper::new(
             Arc::from([GlobPattern::new("kubectl_*").unwrap()]),
             Arc::new(DecisionRoute::Webhook {
@@ -180,6 +192,46 @@ mod tests {
             wrapper.pre_call(&args, &ungated).await.is_ok(),
             "non-matching tool must pass through without consulting the route",
         );
+    }
+
+    #[tokio::test]
+    async fn strict_matching_rejects_unmatched_tools_but_preserves_approval_route() {
+        let wrapper = HitlApprovalWrapper::new(
+            Arc::from([GlobPattern::new("kubectl_*").unwrap()]),
+            Arc::new(DecisionRoute::Webhook {
+                client: WebhookClient::new(
+                    build_webhook_client(),
+                    WebhookUrl::new("http://127.0.0.1:9").unwrap(),
+                ),
+                timeout: Duration::from_secs(2),
+            }),
+            AgentScope::Single { session_id: None },
+            "req-strict".into(),
+        )
+        .with_strict_tool_matching();
+        let args = serde_json::json!({});
+
+        let error = wrapper
+            .pre_call(&args, &ToolCallContext::new("ls"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not match a configured HITL approval pattern"));
+
+        let reserved_name_error = wrapper
+            .pre_call(&args, &ToolCallContext::new("request_approval"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(reserved_name_error.contains("does not match"));
+
+        let matching_error = wrapper
+            .pre_call(&args, &ToolCallContext::new("kubectl_apply"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(matching_error.contains("approval channel error"));
+        assert!(!matching_error.contains("does not match"));
     }
 
     #[test]

@@ -19,7 +19,8 @@
 //! 1. `Agent::maybe_wrap_with_fallback()` wraps the Rig stream with `FallbackToolExecutor`
 //! 2. Executor buffers all text content while streaming through to the client
 //! 3. On `Final` marker, checks buffered text for tool call patterns
-//! 4. If found (and no native tool_calls already handled), executes via `McpManager`
+//! 4. If found (and no native tool_calls already handled), resolves the dynamic
+//!    MCP adaptor and executes it through the configured tool-wrapper chain
 //! 5. Injects synthetic `ToolCall` and `ToolResult` events before the `Final` marker
 //!
 //! ## Supported Formats
@@ -36,7 +37,9 @@ use crate::provider_agent::{
     StreamError, StreamItem, StreamedAssistantContent, StreamedUserContent, ToolCall, ToolResult,
 };
 use crate::string_utils::truncate_for_log;
+use crate::tool_wrapper::{ToolWrapper, WrappedTool};
 use futures::stream::{BoxStream, StreamExt};
+use rig::tool::{Tool, ToolError};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -58,26 +61,46 @@ fn generate_fallback_tool_id() -> String {
 pub struct FallbackToolExecutor {
     mcp_manager: Arc<McpManager>,
     available_tools: Vec<String>,
+    wrapper: Option<Arc<dyn ToolWrapper>>,
+    context_factory: Option<crate::config::ToolContextFactory>,
 }
 
 impl FallbackToolExecutor {
-    /// Create a new executor for text-to-tool parsing.
-    ///
-    /// # Arguments
-    /// * `mcp_manager` - MCP manager for executing discovered tools
-    /// * `available_tools` - Tool names to match against (only these will be executed)
-    ///
-    /// # Note
-    /// If `available_tools` is empty, no tool calls will ever be detected.
-    /// The caller (`Agent::maybe_wrap_with_fallback`) should skip wrapping in this case.
-    pub fn new(mcp_manager: Arc<McpManager>, available_tools: Vec<String>) -> Self {
-        debug!(
-            tool_count = available_tools.len(),
-            "Fallback tool executor created"
-        );
+    pub(crate) fn with_wrapper(
+        mcp_manager: Arc<McpManager>,
+        available_tools: Vec<String>,
+        wrapper: Option<Arc<dyn ToolWrapper>>,
+        context_factory: Option<crate::config::ToolContextFactory>,
+    ) -> Self {
         Self {
             mcp_manager,
             available_tools,
+            wrapper,
+            context_factory,
+        }
+    }
+
+    async fn execute(&self, tool_name: &str, arguments: &str) -> Result<String, ToolError> {
+        let args = match serde_json::from_str(arguments) {
+            Ok(serde_json::Value::Object(args)) => serde_json::Value::Object(args),
+            Ok(_) => serde_json::json!({}),
+            Err(error) => return Err(ToolError::JsonError(error)),
+        };
+        let tool = self
+            .mcp_manager
+            .resolve_tool_adaptor(tool_name)
+            .ok_or_else(|| {
+                ToolError::ToolCallError(format!("Tool '{tool_name}' not found").into())
+            })?;
+        if let Some(wrapper) = &self.wrapper {
+            let wrapper: Arc<dyn ToolWrapper> = wrapper.clone();
+            let mut wrapped = WrappedTool::new(tool, wrapper);
+            if let Some(factory) = self.context_factory.clone() {
+                wrapped = wrapped.with_context_factory(move |name| factory(name));
+            }
+            wrapped.call(args).await
+        } else {
+            tool.call(args).await
         }
     }
 
@@ -161,8 +184,8 @@ impl FallbackToolExecutor {
                                     })
                                 ));
 
-                                let tool_result = executor_clone.mcp_manager
-                                    .execute_fallback_tool(&parsed_call.name, &parsed_call.arguments)
+                                let tool_result = executor_clone
+                                    .execute(&parsed_call.name, &parsed_call.arguments)
                                     .await;
 
                                 match tool_result {
@@ -176,15 +199,17 @@ impl FallbackToolExecutor {
                                             })
                                         ));
                                     }
-                                    Err(e) => {
-                                        warn!(tool = %parsed_call.name, error = %e, "Fallback tool execution failed");
+                                    Err(error) => {
+                                        let error = error.to_string();
+                                        warn!(tool = %parsed_call.name, %error, "Fallback tool execution failed");
 
-                                        // Emit error as tool result
+                                        // Rig's canonical prefix keeps the wire result
+                                        // machine-detectable by every lifecycle consumer.
                                         yield Ok(StreamItem::StreamUserItem(
                                             StreamedUserContent::ToolResult(ToolResult {
                                                 id: tool_call_id.clone(),
                                                 call_id: Some(tool_call_id),
-                                                result: format!("Error: {}", e),
+                                                result: error,
                                             })
                                         ));
                                     }
@@ -306,5 +331,13 @@ mod tests {
         assert!(FallbackToolExecutor::might_contain_tool_call(
             r#"<function=test_tool><parameter=arg>value</parameter></function>"#
         ));
+    }
+
+    #[test]
+    fn fallback_failures_use_canonical_detectable_tool_error_format() {
+        let error = ToolError::ToolCallError("backend unavailable".to_string().into()).to_string();
+
+        assert_eq!(error, "ToolCallError: backend unavailable");
+        assert!(crate::detect_tool_error(&error).is_error());
     }
 }

@@ -42,8 +42,9 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// Events emitted during tool execution for orchestrator visibility.
 #[derive(Debug, Clone)]
@@ -233,6 +234,8 @@ impl RetryHint {
 pub struct ToolCallObserver {
     /// Sender side of the broadcast channel.
     event_tx: broadcast::Sender<ToolEvent>,
+    reliable_tx: mpsc::Sender<ToolEvent>,
+    reliable_rx: Arc<Mutex<Option<mpsc::Receiver<ToolEvent>>>>,
 }
 
 impl ToolCallObserver {
@@ -247,7 +250,15 @@ impl ToolCallObserver {
     ///   for typical workloads. If receivers lag behind, oldest events are dropped.
     pub fn new(capacity: usize) -> (Self, broadcast::Receiver<ToolEvent>) {
         let (event_tx, rx) = broadcast::channel(capacity);
-        (Self { event_tx }, rx)
+        let (reliable_tx, reliable_rx) = mpsc::channel(capacity);
+        (
+            Self {
+                event_tx,
+                reliable_tx,
+                reliable_rx: Arc::new(Mutex::new(Some(reliable_rx))),
+            },
+            rx,
+        )
     }
 
     /// Create a new subscriber for tool events.
@@ -256,6 +267,16 @@ impl ToolCallObserver {
     /// If a subscriber falls too far behind, it will receive a `Lagged` error.
     pub fn subscribe(&self) -> broadcast::Receiver<ToolEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Take the single lossless receiver used by the orchestration event stream.
+    pub(crate) fn take_reliable_receiver(&self) -> Option<mpsc::Receiver<ToolEvent>> {
+        self.reliable_rx.lock().unwrap().take()
+    }
+
+    pub(crate) async fn emit_reliable(&self, event: ToolEvent) {
+        let _ = self.reliable_tx.send(event.clone()).await;
+        let _ = self.event_tx.send(event);
     }
 
     /// Emit a tool event to all subscribers.
@@ -277,6 +298,8 @@ impl Clone for ToolCallObserver {
     fn clone(&self) -> Self {
         Self {
             event_tx: self.event_tx.clone(),
+            reliable_tx: self.reliable_tx.clone(),
+            reliable_rx: Arc::clone(&self.reliable_rx),
         }
     }
 }
@@ -386,6 +409,33 @@ mod tests {
             }
             _ => panic!("Expected CallCompleted events"),
         }
+    }
+
+    #[tokio::test]
+    async fn reliable_receiver_does_not_drop_events_at_broadcast_capacity() {
+        let (observer, _broadcast_rx) = ToolCallObserver::new(1);
+        let mut reliable = observer.take_reliable_receiver().unwrap();
+        let producer = tokio::spawn(async move {
+            for index in 0..100 {
+                observer
+                    .emit_reliable(ToolEvent::call_completed_success(
+                        format!("call_{index}"),
+                        "result",
+                        1,
+                    ))
+                    .await;
+            }
+        });
+
+        for index in 0..100 {
+            match reliable.recv().await.unwrap() {
+                ToolEvent::CallCompleted { tool_call_id, .. } => {
+                    assert_eq!(tool_call_id, format!("call_{index}"));
+                }
+                other => panic!("expected completed event, got {other:?}"),
+            }
+        }
+        producer.await.unwrap();
     }
 
     #[test]

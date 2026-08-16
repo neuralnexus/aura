@@ -7,7 +7,7 @@ default, one shipped networked backend, store plus event bus as distinct
 capabilities). This note carries the trait method sets, the backend key/topic
 schema, the config and wire formats, the wiring changes, and the phased rollout.
 
-**Status:** living design note, current as of 2026-07-20. The ADR holds the
+**Status:** living design note, current as of 2026-08-11. The ADR holds the
 durable decision. **Phase 1 of §11 (traits + in-memory refactor) is implemented:**
 `aura::session_store` defines `ApprovalStore` and `EventBus` with in-memory impls,
 `PendingApprovals` rides on them (wake handles stay local, decisions travel over the
@@ -30,9 +30,11 @@ streaming/cancel over the bus) is implemented:** `BusBridgedExecutor` and the
 §6.2) fan execution events out over `a2a:task:{id}` and route cancels over
 `a2a:cancel:{id}`. With `backend = "redis"`, every A2A flow — send, poll, list,
 history, stream, subscribe, cancel — and conversational HITL approvals are
-cross-pod. Helm wiring (§10, phase 5) is not built yet. References to existing
-aura code (file:line, module paths) are where-to-look pointers and move as the
-code does.
+cross-pod. **Phase 5 (Helm and deployment wiring) is implemented:** the chart
+configures the shared backend and investigation retention, validates durable
+investigation prerequisites, and keeps investigation rollouts single-version
+with `Recreate`. References to existing aura code (file:line, module paths) are
+where-to-look pointers and move as the code does.
 
 **Goal of iteration 1:** make the state AURA _already has_ work across pods, so a
 load-balanced multi-replica deployment (Helm prod runs 3–10 replicas, no session
@@ -456,20 +458,22 @@ ambiguously imply one store per agent config.
 | `AURA_SESSION_STORE_PREFIX`               | key namespace; lets deployments share a cluster (default `aura`) |
 | `AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS` | backend connection timeout (default 5)                           |
 | `AURA_SESSION_STORE_TASK_TTL_SECS`        | A2A task record TTL, `0` → no expiry (default 86400)             |
+| `AURA_SESSION_STORE_INVESTIGATION_TTL_SECS` | terminal investigation retention, `0` → no expiry (default 604800) |
 
 An approval-TTL env var lands with phase 3 (`0` → derive from each approval's
 `expires_at`).
 
-Cargo feature flags keep the default build free of the Redis client:
+The production/default web-server build includes the Redis client. Minimal
+embedders can still exclude it with `--no-default-features`:
 
 ```toml
 # aura-web-server
 [features]
+default = ["otel", "session-store-redis"]
 session-store-redis = ["dep:redis"]   # redis-rs; talks to Redis and Valkey
 ```
 
-Build with `--features session-store-redis` for the shipped image; the trait and the
-in-memory impl are always compiled.
+The trait and in-memory implementation are always compiled.
 
 ---
 
@@ -496,10 +500,16 @@ behind `PendingApprovals` gains the store/bus handles.
 
 ## 10. Deployment changes (Helm)
 
-- Add an optional Valkey dependency (subchart or a pre-existing managed instance) and
-  `values` for `sessionStore.enabled`, `url` (via Secret), `keyPrefix`, TTLs.
-- Set `AURA_SESSION_STORE=redis` + `AURA_SESSION_STORE_URL` (from Secret) in the
-  Deployment env when enabled.
+- Configure `sessionStore.backend`, `sessionStore.urlSecret`,
+  `sessionStore.prefix`, and the task/investigation TTL values for a pre-existing
+  Redis or Valkey instance.
+- The Deployment renders `AURA_SESSION_STORE=redis` and reads
+  `AURA_SESSION_STORE_URL` from the configured Secret.
+- The external Redis/Valkey service must use `maxmemory-policy=noeviction` and
+  durable persistence (AOF and/or appropriately frequent RDB snapshots). Aura's
+  startup probe verifies its unprivileged production command set, but does not
+  require `CONFIG GET`; managed service ACLs commonly reserve `CONFIG` for
+  administrators, so deployment policy and monitoring own these settings.
 - With the shared store plus the bus (approvals, A2A tasks, and A2A streaming/cancel all
   cross-pod), **no session affinity is required** — leave the Service at the default
   `sessionAffinity: None`. `ClientIP` or ingress cookie affinity is not needed and should
@@ -530,7 +540,9 @@ behind `PendingApprovals` gains the store/bus handles.
    and `subscribe_to_task` falls back to a store-snapshot + bus relay when the
    execution lives on another pod. Depends on the shared task store (phase 2) and
    the `EventBus` impl (phase 3).
-5. **Helm/Valkey packaging + docs.** Values, Secret wiring, `/health`, runbook.
+5. **Helm/Valkey packaging + docs.** ✅ **Implemented (2026-08-11).** Values,
+   Secret wiring, health/readiness probes, investigation safety validation, and
+   deployment requirements for eviction policy and persistence.
 
 Each phase is a self-contained issue/PR. Phase 1 is the prerequisite for everything else;
 phases 2 and 3 are independent and can land in either order; phase 4 needs both.

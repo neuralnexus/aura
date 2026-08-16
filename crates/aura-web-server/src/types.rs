@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::investigations::InvestigationService;
 use crate::session_store::SessionStore;
 use crate::streaming::ToolResultMode;
 
@@ -110,6 +111,8 @@ pub struct AppState {
     pub hitl_webhook_hmac: Option<aura::hitl::WebhookHmac>,
     /// The session-state backend.
     pub session_store: Arc<dyn SessionStore>,
+    /// Alert-triggered durable investigation control plane.
+    pub investigations: Option<Arc<InvestigationService>>,
 }
 
 /// OpenAI-compatible message role

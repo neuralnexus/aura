@@ -5,10 +5,15 @@
 //! when a request arrives, ensuring MCP progress notifications route correctly
 //! and avoiding duplicate resource allocation.
 
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::stream::{self, BoxStream};
+use futures::Stream;
+use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -26,11 +31,53 @@ use super::orchestrator::{
 /// allocation and ensure MCP progress notifications route correctly.
 pub struct OrchestratorFactory {
     agent_config: AgentRuntimeConfig,
+    active_runs: Arc<Mutex<HashMap<String, ActiveOrchestrationRun>>>,
+}
+
+#[derive(Clone)]
+struct ActiveOrchestrationRun {
+    cancel: CancellationToken,
+    done: CancellationToken,
+}
+
+struct ActiveRunGuard {
+    request_id: String,
+    done: CancellationToken,
+    active_runs: Arc<Mutex<HashMap<String, ActiveOrchestrationRun>>>,
+}
+
+struct OrchestrationEventStream {
+    receiver: tokio::sync::mpsc::Receiver<Result<StreamItem, StreamError>>,
+    cancel: CancellationToken,
+}
+
+impl Stream for OrchestrationEventStream {
+    type Item = Result<StreamItem, StreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.receiver.poll_recv(cx)
+    }
+}
+
+impl Drop for OrchestrationEventStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        self.active_runs.lock().unwrap().remove(&self.request_id);
+        self.done.cancel();
+    }
 }
 
 impl OrchestratorFactory {
     pub fn new(agent_config: AgentRuntimeConfig) -> Self {
-        Self { agent_config }
+        Self {
+            agent_config,
+            active_runs: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Spawn the background orchestration task and return its event stream.
@@ -52,6 +99,15 @@ impl OrchestratorFactory {
         outer_budget: Option<Duration>,
     ) -> BoxStream<'static, Result<StreamItem, StreamError>> {
         let agent_config = self.agent_config.clone();
+        let done = CancellationToken::new();
+        self.active_runs.lock().unwrap().insert(
+            request_id.clone(),
+            ActiveOrchestrationRun {
+                cancel: cancel_token.clone(),
+                done: done.clone(),
+            },
+        );
+        let active_runs = self.active_runs.clone();
 
         // Create channel for orchestrator events
         let (event_tx, event_rx) =
@@ -62,12 +118,20 @@ impl OrchestratorFactory {
         let parent_span = tracing::Span::current();
         tokio::spawn(tracing::Instrument::instrument(
             async move {
-                let mut orchestrator = match Orchestrator::new(agent_config).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        let _ = event_tx.send(Err(e)).await;
-                        return;
-                    }
+                let _active_run = ActiveRunGuard {
+                    request_id: request_id.clone(),
+                    done,
+                    active_runs,
+                };
+                let mut orchestrator = tokio::select! {
+                    result = Orchestrator::new(agent_config) => match result {
+                        Ok(orchestrator) => orchestrator,
+                        Err(error) => {
+                            let _ = event_tx.send(Err(error)).await;
+                            return;
+                        }
+                    },
+                    _ = cancel_token_clone.cancelled() => return,
                 };
                 // Share the caller's usage handle so accumulate_usage() writes
                 // are visible to the streaming handler (UsageState is Arc-backed).
@@ -132,12 +196,10 @@ impl OrchestratorFactory {
             parent_span,
         ));
 
-        // Convert receiver to stream
-        let stream = stream::unfold(event_rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-
-        Box::pin(stream)
+        Box::pin(OrchestrationEventStream {
+            receiver: event_rx,
+            cancel: cancel_token,
+        })
     }
 }
 
@@ -206,8 +268,32 @@ impl StreamingAgent for OrchestratorFactory {
         (stream, cancel_tx, usage_state)
     }
 
-    async fn cancel_and_close_mcp(&self, _request_id: &str, _reason: &str) -> usize {
-        // No-op: cancellation is handled inside the spawned task via cancel_token.
+    async fn cancel_and_close_mcp(&self, request_id: &str, _reason: &str) -> usize {
+        let active = self.active_runs.lock().unwrap().get(request_id).cloned();
+        if let Some(active) = active {
+            active.cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(5), active.done.cancelled()).await;
+            return 1;
+        }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_event_stream_cancels_the_orchestration() {
+        let (_tx, receiver) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let stream = OrchestrationEventStream {
+            receiver,
+            cancel: cancel.clone(),
+        };
+
+        drop(stream);
+
+        assert!(cancel.is_cancelled());
     }
 }

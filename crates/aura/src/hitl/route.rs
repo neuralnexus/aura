@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aura_config::{DecisionRouteConfig, GlobPattern, HitlConfig, WebhookUrl};
+use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use super::decision::{ApprovalDecision, ApprovalOutcome};
@@ -23,9 +24,10 @@ use crate::approval_event_broker::{self, ApprovalLifecycleEvent};
 /// failing closed. Without this, an unreachable host can hang the connect
 /// phase for the full route timeout (e.g. 300s).
 const WEBHOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Request-stable HITL state shared by the config gate and the agent-callable
-/// tool: the compiled glob patterns and the resolved decision route. Built once
+/// tool: the compiled glob patterns, match policy, and resolved decision route. Built once
 /// per request in the builder and shared (by `Arc`) across orchestration
 /// workers; the per-agent [`AgentScope`] and request id are supplied at gate
 /// construction rather than stored here.
@@ -35,6 +37,7 @@ const WEBHOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct HitlRuntime {
     pub patterns: Arc<[GlobPattern]>,
     pub route: Arc<DecisionRoute>,
+    strict_tool_matching: bool,
 }
 
 impl HitlRuntime {
@@ -84,7 +87,19 @@ impl HitlRuntime {
         Self {
             patterns: Arc::from(config.require_approval.clone()),
             route: Arc::new(route),
+            strict_tool_matching: false,
         }
+    }
+
+    /// Require every intercepted tool name to match an approval pattern.
+    #[must_use]
+    pub fn with_strict_tool_matching(mut self) -> Self {
+        self.strict_tool_matching = true;
+        self
+    }
+
+    pub(crate) fn strict_tool_matching(&self) -> bool {
+        self.strict_tool_matching
     }
 }
 
@@ -101,6 +116,10 @@ pub enum ApprovalError {
     BadStatus { status: u16 },
     #[error("approval webhook response parse error: {0}")]
     Parse(String),
+    #[error("approval webhook response exceeds {limit} bytes")]
+    ResponseTooLarge { limit: usize },
+    #[error("approval lifecycle persistence failed")]
+    LifecyclePersistence,
     /// An unusable webhook signing configuration, with the reason.
     #[error("approval webhook signing misconfigured: {0}")]
     Misconfigured(String),
@@ -154,12 +173,23 @@ impl DecisionRoute {
                 // either must find the parked record already resolvable.
                 let handle = registry.register(request, *timeout).await;
 
-                approval_event_broker::publish(&request_id, requested_event).await;
-                approval_event_broker::publish(
+                if approval_event_broker::publish_checked(&request_id, requested_event)
+                    .await
+                    .is_err()
+                {
+                    registry.remove(&decision_id).await;
+                    return Err(ApprovalError::LifecyclePersistence);
+                }
+                if approval_event_broker::publish_checked(
                     &request_id,
                     ApprovalLifecycleEvent::Pending(pending_event),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    registry.remove(&decision_id).await;
+                    return Err(ApprovalError::LifecyclePersistence);
+                }
 
                 let outcome = handle.outcome(cancel).await;
                 if matches!(
@@ -171,20 +201,27 @@ impl DecisionRoute {
 
                 let completed_event =
                     events::completed(decision_id, &outcome, &scope, started.elapsed());
-                approval_event_broker::publish(
+                let completion_published = approval_event_broker::publish_checked(
                     &request_id,
                     ApprovalLifecycleEvent::Completed(completed_event),
                 )
                 .await;
+                if completion_published.is_err() {
+                    return Err(ApprovalError::LifecyclePersistence);
+                }
 
                 Ok(outcome)
             }
             Self::Webhook { client, timeout } => {
-                approval_event_broker::publish(
+                if approval_event_broker::publish_checked(
                     &request_id,
                     ApprovalLifecycleEvent::Requested((&request).into()),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    return Err(ApprovalError::LifecyclePersistence);
+                }
 
                 let result = client.request_approval(&request, *timeout).await;
                 let completed = match &result {
@@ -198,11 +235,14 @@ impl DecisionRoute {
                         started.elapsed(),
                     ),
                 };
-                approval_event_broker::publish(
+                let completion_published = approval_event_broker::publish_checked(
                     &request_id,
                     ApprovalLifecycleEvent::Completed(completed),
                 )
                 .await;
+                if completion_published.is_err() {
+                    return Err(ApprovalError::LifecyclePersistence);
+                }
                 result
             }
         }
@@ -215,6 +255,7 @@ impl DecisionRoute {
 pub(crate) fn build_webhook_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(WEBHOOK_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client builder only fails on TLS backend init")
 }
@@ -407,14 +448,19 @@ impl WebhookClient {
                 // ingress before any parse.
                 let signature = header_value(resp.headers(), super::signing::SIGNATURE_HEADER);
                 let timestamp = header_value(resp.headers(), super::signing::TIMESTAMP_HEADER);
-                let body = match resp.bytes().await {
+                let body = match read_webhook_body(resp).await {
                     Ok(body) => body,
-                    // A timeout firing mid-body download is still a timeout, not
-                    // a transport fault — keep the classification honest.
-                    Err(e) if e.is_timeout() => {
+                    Err(WebhookBodyError::Timeout) => {
                         return Ok(ApprovalOutcome::TimedOut { waited: timeout });
                     }
-                    Err(e) => return Err(ApprovalError::Transport(e.to_string())),
+                    Err(WebhookBodyError::TooLarge) => {
+                        return Err(ApprovalError::ResponseTooLarge {
+                            limit: MAX_WEBHOOK_RESPONSE_BYTES,
+                        });
+                    }
+                    Err(WebhookBodyError::Transport(error)) => {
+                        return Err(ApprovalError::Transport(error));
+                    }
                 };
                 let response_context =
                     SigningContext::new(&format!("approval-decision:{}", request.decision_id))
@@ -454,16 +500,52 @@ impl WebhookClient {
                         status: status.as_u16(),
                     });
                 }
-                match resp.json::<ApprovalDecisionWire>().await {
-                    Ok(wire) => Ok(ApprovalOutcome::Decided(ApprovalDecision::from(wire))),
-                    // A timeout firing mid-body download is still a timeout, not a
-                    // parse fault — keep the error-vs-decision classification honest.
-                    Err(e) if e.is_timeout() => Ok(ApprovalOutcome::TimedOut { waited: timeout }),
-                    Err(e) => Err(ApprovalError::Parse(e.to_string())),
+                match read_webhook_body(resp).await {
+                    Ok(body) => serde_json::from_slice::<ApprovalDecisionWire>(&body)
+                        .map(|wire| ApprovalOutcome::Decided(ApprovalDecision::from(wire)))
+                        .map_err(|error| ApprovalError::Parse(error.to_string())),
+                    Err(WebhookBodyError::Timeout) => {
+                        Ok(ApprovalOutcome::TimedOut { waited: timeout })
+                    }
+                    Err(WebhookBodyError::TooLarge) => Err(ApprovalError::ResponseTooLarge {
+                        limit: MAX_WEBHOOK_RESPONSE_BYTES,
+                    }),
+                    Err(WebhookBodyError::Transport(error)) => Err(ApprovalError::Transport(error)),
                 }
             }
         }
     }
+}
+
+enum WebhookBodyError {
+    Timeout,
+    TooLarge,
+    Transport(String),
+}
+
+async fn read_webhook_body(response: reqwest::Response) -> Result<bytes::Bytes, WebhookBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_WEBHOOK_RESPONSE_BYTES as u64)
+    {
+        return Err(WebhookBodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            if error.is_timeout() {
+                WebhookBodyError::Timeout
+            } else {
+                WebhookBodyError::Transport(error.to_string())
+            }
+        })?;
+        if body.len().saturating_add(chunk.len()) > MAX_WEBHOOK_RESPONSE_BYTES {
+            return Err(WebhookBodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
 }
 
 /// A configured webhook URL that would carry signed traffic in plaintext.
@@ -756,6 +838,47 @@ mod tests {
             result.unwrap(),
             ApprovalOutcome::Decided(ApprovalDecision::Approved)
         );
+    }
+
+    #[tokio::test]
+    async fn conversational_approval_completion_is_published_before_decide_returns() {
+        let request_id = format!("req_order_{}", uuid::Uuid::new_v4().simple());
+        let mut events = crate::approval_event_broker::subscribe(&request_id).await;
+        let (registry, route) = conv_route(Duration::from_secs(60));
+        let request = single_request(
+            &request_id,
+            ApprovalOrigin::ConfigGate {
+                matched_pattern: "dangerous_*".into(),
+            },
+        );
+        let decision_id = request.decision_id;
+        let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+        let decide = tokio::spawn(async move { route.decide(request, &cancel).await });
+
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::approval_event_broker::ApprovalLifecycleEvent::Requested(_))
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::approval_event_broker::ApprovalLifecycleEvent::Pending(_))
+        ));
+        registry
+            .resolve(&decision_id, ApprovalDecision::Approved)
+            .await
+            .unwrap();
+
+        let completed = events.recv().await.expect("completed event");
+        assert!(matches!(
+            completed,
+            crate::approval_event_broker::ApprovalLifecycleEvent::Completed(_)
+        ));
+        assert_eq!(
+            decide.await.unwrap().unwrap(),
+            ApprovalOutcome::Decided(ApprovalDecision::Approved)
+        );
+
+        crate::approval_event_broker::unsubscribe(&request_id).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1329,6 +1452,95 @@ mod tests {
         }
 
         crate::approval_event_broker::unsubscribe(&request_id).await;
+    }
+
+    #[tokio::test]
+    async fn webhook_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/decision", target.local_addr().unwrap());
+        let redirect = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_url = format!("http://{}/approval", redirect.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = redirect.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(redirect_url).unwrap(),
+        );
+        let request = single_request(
+            "redirect-test",
+            ApprovalOrigin::AgentRequested {
+                reason: "test".to_string(),
+            },
+        );
+
+        let error = client
+            .request_approval(&request, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            super::ApprovalError::BadStatus { status: 302 }
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err(),
+            "redirect target must not receive approval credentials or arguments"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn webhook_response_size_is_bounded_before_buffering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/approval", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(url).unwrap(),
+        );
+        let request = single_request(
+            "size-test",
+            ApprovalOrigin::AgentRequested {
+                reason: "test".to_string(),
+            },
+        );
+
+        let error = client
+            .request_approval(&request, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            super::ApprovalError::ResponseTooLarge { .. }
+        ));
+        server.await.unwrap();
     }
 
     // -----------------------------------------------------------------

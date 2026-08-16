@@ -158,6 +158,8 @@ pub enum OrchestratorEvent {
         tool_name: String,
         /// ID of the worker or orchestrator that called the tool
         worker_id: String,
+        /// Production-observation eligibility.
+        production_evidence: bool,
         /// Arguments passed to the tool
         arguments: serde_json::Value,
     },

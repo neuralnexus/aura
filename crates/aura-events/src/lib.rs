@@ -15,6 +15,7 @@
 //! producing SSE (server) and parsing SSE (client) with the same types.
 
 pub mod event_names;
+pub mod investigation;
 pub mod orchestration;
 
 use serde::{Deserialize, Serialize};

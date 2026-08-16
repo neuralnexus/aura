@@ -15,6 +15,7 @@
 //! | `AURA_SESSION_STORE_PREFIX`               | key/topic namespace (default `aura`)        |
 //! | `AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS` | connection timeout (default 5)              |
 //! | `AURA_SESSION_STORE_TASK_TTL_SECS`        | A2A task TTL, 0 = no expiry (default 86400) |
+//! | `AURA_SESSION_STORE_INVESTIGATION_TTL_SECS` | investigation TTL (default 604800)       |
 
 use crate::error::ConfigError;
 use std::fmt;
@@ -77,11 +78,15 @@ pub struct RedisSessionStoreConfig {
     pub connect_timeout: Duration,
     /// A2A task record TTL in seconds.
     pub task_ttl_secs: Option<NonZeroU64>,
+    /// Investigation record and timeline TTL in seconds.
+    pub investigation_ttl_secs: Option<NonZeroU64>,
 }
 
 const DEFAULT_KEY_PREFIX: &str = "aura";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TASK_TTL_SECS: u64 = 86_400;
+const DEFAULT_INVESTIGATION_TTL_SECS: u64 = 604_800;
+const MAX_TTL_SECS: u64 = 3_155_760_000;
 
 impl SessionStoreConfig {
     /// Build the deployment's session-store configuration from the
@@ -112,22 +117,44 @@ impl SessionStoreConfig {
 impl RedisSessionStoreConfig {
     /// Read the Redis connection settings from the environment. The URL is
     /// required; everything else falls back to its default. A TTL of `0`
-    /// disables task expiry.
+    /// disables expiry for that record class.
     fn from_env() -> Result<Self, ConfigError> {
         let url = env_var("AURA_SESSION_STORE_URL").ok_or_else(|| {
             ConfigError::Validation(
                 "AURA_SESSION_STORE=redis requires AURA_SESSION_STORE_URL".to_string(),
             )
         })?;
+        let connect_timeout_secs = env_var_u64("AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS")?
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT.as_secs());
+        if connect_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS must be at least 1".to_string(),
+            ));
+        }
+        let task_ttl_secs =
+            env_var_u64("AURA_SESSION_STORE_TASK_TTL_SECS")?.unwrap_or(DEFAULT_TASK_TTL_SECS);
+        let investigation_ttl_secs = env_var_u64("AURA_SESSION_STORE_INVESTIGATION_TTL_SECS")?
+            .unwrap_or(DEFAULT_INVESTIGATION_TTL_SECS);
+        for (name, value) in [
+            ("AURA_SESSION_STORE_TASK_TTL_SECS", task_ttl_secs),
+            (
+                "AURA_SESSION_STORE_INVESTIGATION_TTL_SECS",
+                investigation_ttl_secs,
+            ),
+        ] {
+            if value > MAX_TTL_SECS {
+                return Err(ConfigError::Validation(format!(
+                    "{name} cannot exceed {MAX_TTL_SECS} seconds"
+                )));
+            }
+        }
         Ok(Self {
             url,
             key_prefix: env_var("AURA_SESSION_STORE_PREFIX")
                 .unwrap_or_else(|| DEFAULT_KEY_PREFIX.to_string()),
-            connect_timeout: env_var_u64("AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS")?
-                .map_or(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs),
-            task_ttl_secs: NonZeroU64::new(
-                env_var_u64("AURA_SESSION_STORE_TASK_TTL_SECS")?.unwrap_or(DEFAULT_TASK_TTL_SECS),
-            ),
+            connect_timeout: Duration::from_secs(connect_timeout_secs),
+            task_ttl_secs: NonZeroU64::new(task_ttl_secs),
+            investigation_ttl_secs: NonZeroU64::new(investigation_ttl_secs),
         })
     }
 }
@@ -159,6 +186,7 @@ mod tests {
             "AURA_SESSION_STORE_PREFIX",
             "AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS",
             "AURA_SESSION_STORE_TASK_TTL_SECS",
+            "AURA_SESSION_STORE_INVESTIGATION_TTL_SECS",
         ] {
             unsafe { std::env::remove_var(var) };
         }
@@ -190,6 +218,7 @@ mod tests {
             std::env::set_var("AURA_SESSION_STORE_PREFIX", "aura:env");
             std::env::set_var("AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS", "2");
             std::env::set_var("AURA_SESSION_STORE_TASK_TTL_SECS", "3600");
+            std::env::set_var("AURA_SESSION_STORE_INVESTIGATION_TTL_SECS", "7200");
         }
         let config = SessionStoreConfig::from_env();
         clear_env();
@@ -198,6 +227,7 @@ mod tests {
         assert_eq!(redis.key_prefix, "aura:env");
         assert_eq!(redis.connect_timeout, Duration::from_secs(2));
         assert_eq!(redis.task_ttl_secs, NonZeroU64::new(3600));
+        assert_eq!(redis.investigation_ttl_secs, NonZeroU64::new(7200));
     }
 
     #[test]
@@ -214,6 +244,7 @@ mod tests {
         assert_eq!(redis.key_prefix, "aura");
         assert_eq!(redis.connect_timeout, Duration::from_secs(5));
         assert_eq!(redis.task_ttl_secs, NonZeroU64::new(86_400));
+        assert_eq!(redis.investigation_ttl_secs, NonZeroU64::new(604_800));
     }
 
     #[test]
@@ -262,6 +293,20 @@ mod tests {
     }
 
     #[test]
+    fn zero_connect_timeout_rejected() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe {
+            std::env::set_var("AURA_SESSION_STORE", "redis");
+            std::env::set_var("AURA_SESSION_STORE_URL", "redis://envhost:6379");
+            std::env::set_var("AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS", "0");
+        }
+        let error = SessionStoreConfig::from_env().unwrap_err();
+        clear_env();
+        assert!(error.to_string().contains("must be at least 1"));
+    }
+
+    #[test]
     fn zero_ttl_disables_expiry() {
         let _guard = test_env_lock::lock();
         clear_env();
@@ -269,10 +314,30 @@ mod tests {
             std::env::set_var("AURA_SESSION_STORE", "redis");
             std::env::set_var("AURA_SESSION_STORE_URL", "redis://envhost:6379");
             std::env::set_var("AURA_SESSION_STORE_TASK_TTL_SECS", "0");
+            std::env::set_var("AURA_SESSION_STORE_INVESTIGATION_TTL_SECS", "0");
         }
         let config = SessionStoreConfig::from_env();
         clear_env();
-        assert_eq!(expect_redis(config.unwrap()).task_ttl_secs, None);
+        let redis = expect_redis(config.unwrap());
+        assert_eq!(redis.task_ttl_secs, None);
+        assert_eq!(redis.investigation_ttl_secs, None);
+    }
+
+    #[test]
+    fn excessive_ttl_is_rejected() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe {
+            std::env::set_var("AURA_SESSION_STORE", "redis");
+            std::env::set_var("AURA_SESSION_STORE_URL", "redis://envhost:6379");
+            std::env::set_var(
+                "AURA_SESSION_STORE_INVESTIGATION_TTL_SECS",
+                (MAX_TTL_SECS + 1).to_string(),
+            );
+        }
+        let error = SessionStoreConfig::from_env().unwrap_err();
+        clear_env();
+        assert!(error.to_string().contains("cannot exceed"));
     }
 
     #[test]

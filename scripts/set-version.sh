@@ -1,7 +1,7 @@
 #!/bin/bash
 # Replacement for `cargo set-version` from cargo-edit
 # cargo-edit has dependency issues with Rust edition2024 requirements
-# This script updates version in workspace Cargo.toml files
+# This script updates workspace Cargo versions and the Helm appVersion.
 
 set -e
 
@@ -37,6 +37,13 @@ for toml in crates/*/Cargo.toml; do
         fi
     fi
 done
+
+# Keep the default Helm image tag aligned with the application release.
+if [ -f "deployment/helm/aura/Chart.yaml" ]; then
+    sed -i.bak -E "s/^appVersion:.*/appVersion: ${VERSION}/" deployment/helm/aura/Chart.yaml
+    rm -f deployment/helm/aura/Chart.yaml.bak
+    echo "Updated deployment/helm/aura/Chart.yaml"
+fi
 
 make update-lockfile
 echo "Version update complete"

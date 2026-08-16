@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::mcp_response::CallOutcome;
 use crate::tool_call_observer::{RetryHint, ToolCallObserver, ToolEvent};
 use crate::tool_wrapper::{
-    ToolCallContext, ToolWrapper, TransformArgsResult, TransformOutputResult,
+    PreCallOutcome, ToolCallContext, ToolWrapper, TransformArgsResult, TransformOutputResult,
 };
 use rig::tool::ToolError;
 
@@ -54,14 +54,6 @@ impl ToolWrapper for ObserverWrapper {
         // Generate a unique tool call ID
         let tool_call_id = generate_tool_call_id(self.task_id, &ctx.tool_name);
 
-        // Emit CallStarted event
-        self.observer.emit(ToolEvent::call_started(
-            &tool_call_id,
-            &ctx.tool_name,
-            &ctx.tool_initiator_id,
-            args.clone(),
-        ));
-
         // Store tool_call_id in extracted data for use in on_complete
         let extracted = serde_json::json!({
             "observer_tool_call_id": tool_call_id
@@ -83,6 +75,30 @@ impl ToolWrapper for ObserverWrapper {
         TransformOutputResult::new(output)
     }
 
+    fn write_context(&self, extracted: Option<&Value>, ctx: &mut ToolCallContext) {
+        ctx.observer_call_id = observer_call_id(extracted).map(str::to_string);
+    }
+
+    async fn pre_call(
+        &self,
+        args: &Value,
+        ctx: &ToolCallContext,
+    ) -> Result<PreCallOutcome, ToolError> {
+        if ctx.observer_events_suppressed() {
+            return Ok(PreCallOutcome::Proceed);
+        }
+        let tool_call_id = ctx.observer_call_id.as_deref().unwrap_or("unknown");
+        self.observer
+            .emit_reliable(ToolEvent::call_started(
+                tool_call_id,
+                &ctx.tool_name,
+                &ctx.tool_initiator_id,
+                args.clone(),
+            ))
+            .await;
+        Ok(PreCallOutcome::Proceed)
+    }
+
     fn handle_error(
         &self,
         error: ToolError,
@@ -100,44 +116,61 @@ impl ToolWrapper for ObserverWrapper {
         result: Result<&str, &str>,
         duration_ms: u64,
     ) {
+        if ctx.observer_events_suppressed() {
+            return;
+        }
         // Extract tool_call_id from the extracted data
-        let tool_call_id = extracted
-            .and_then(|v| {
-                // Handle both direct object and array from ComposedWrapper
-                if let Some(arr) = v.as_array() {
-                    // Find the object with observer_tool_call_id
-                    arr.iter()
-                        .find_map(|item| item.get("observer_tool_call_id"))
-                        .and_then(|v| v.as_str())
-                } else {
-                    v.get("observer_tool_call_id").and_then(|v| v.as_str())
-                }
-            })
-            .unwrap_or_else(|| {
-                // Fallback: generate a new ID (shouldn't happen in normal flow)
-                tracing::warn!(
-                    "observer_tool_call_id not found in extracted data for {}",
-                    ctx.tool_name
-                );
-                "unknown"
-            });
+        let tool_call_id = observer_call_id(extracted).unwrap_or_else(|| {
+            // Fallback: generate a new ID (shouldn't happen in normal flow)
+            tracing::warn!(
+                "observer_tool_call_id not found in extracted data for {}",
+                ctx.tool_name
+            );
+            "unknown"
+        });
 
         // Emit CallCompleted event (full output — truncation happens at SSE handler layer)
         let event = match result {
-            Ok(output) => ToolEvent::call_completed_success(tool_call_id, output, duration_ms),
+            Ok(output)
+                if matches!(
+                    crate::detect_tool_error(output),
+                    crate::ToolResultStatus::Success
+                ) =>
+            {
+                ToolEvent::call_completed_success(tool_call_id, output, duration_ms)
+            }
+            Ok(output) => ToolEvent::call_completed_error(
+                tool_call_id,
+                output,
+                Some(RetryHint::NoRetry),
+                duration_ms,
+            ),
             Err(err) => {
                 let retry_hint = RetryHint::from_error_message(err);
                 ToolEvent::call_completed_error(tool_call_id, err, Some(retry_hint), duration_ms)
             }
         };
 
-        self.observer.emit(event);
+        self.observer.emit_reliable(event).await;
+    }
+}
+
+fn observer_call_id(extracted: Option<&Value>) -> Option<&str> {
+    let value = extracted?;
+    if let Some(items) = value.as_array() {
+        items
+            .iter()
+            .find_map(|item| item.get("observer_tool_call_id"))
+            .and_then(Value::as_str)
+    } else {
+        value.get("observer_tool_call_id").and_then(Value::as_str)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_generate_tool_call_id() {
@@ -156,16 +189,26 @@ mod tests {
         assert!(id3.contains("fetch"));
     }
 
+    #[test]
+    fn observer_id_is_found_in_composed_extracted_data() {
+        let extracted = serde_json::json!([
+            {"other": true},
+            {"observer_tool_call_id": "call-1"}
+        ]);
+        assert_eq!(observer_call_id(Some(&extracted)), Some("call-1"));
+    }
+
     #[tokio::test]
     async fn test_observer_wrapper_emits_events() {
         let (observer, mut rx) = ToolCallObserver::new(8);
         let wrapper = ObserverWrapper::new(observer, 42);
 
-        let ctx = ToolCallContext::new("test_tool");
+        let mut ctx = ToolCallContext::new("test_tool");
         let args = serde_json::json!({"param": "value"});
 
-        // Call transform_args (should emit CallStarted)
-        let result = wrapper.transform_args(args, &ctx);
+        let result = wrapper.transform_args(args.clone(), &ctx);
+        wrapper.write_context(result.extracted.as_ref(), &mut ctx);
+        wrapper.pre_call(&args, &ctx).await.unwrap();
 
         // Verify CallStarted was emitted
         let event = rx.recv().await.unwrap();
@@ -208,11 +251,12 @@ mod tests {
         let (observer, mut rx) = ToolCallObserver::new(8);
         let wrapper = ObserverWrapper::new(observer, 42);
 
-        let ctx = ToolCallContext::new("test_tool").with_task_context(0, "worker".into(), 1);
+        let mut ctx = ToolCallContext::new("test_tool").with_task_context(0, "worker".into(), 1);
         let args = serde_json::json!({"param": "value"});
 
-        // Call transform_args (should emit CallStarted)
-        let result = wrapper.transform_args(args, &ctx);
+        let result = wrapper.transform_args(args.clone(), &ctx);
+        wrapper.write_context(result.extracted.as_ref(), &mut ctx);
+        wrapper.pre_call(&args, &ctx).await.unwrap();
 
         // Verify CallStarted was emitted
         let event = rx.recv().await.unwrap();
@@ -254,8 +298,11 @@ mod tests {
         let (observer, mut rx) = ToolCallObserver::new(8);
         let wrapper = ObserverWrapper::new(observer, 0);
 
-        let ctx = ToolCallContext::new("failing_tool");
-        let result = wrapper.transform_args(serde_json::json!({}), &ctx);
+        let mut ctx = ToolCallContext::new("failing_tool");
+        let args = serde_json::json!({});
+        let result = wrapper.transform_args(args.clone(), &ctx);
+        wrapper.write_context(result.extracted.as_ref(), &mut ctx);
+        wrapper.pre_call(&args, &ctx).await.unwrap();
 
         // Skip CallStarted
         let _ = rx.recv().await.unwrap();
@@ -278,5 +325,75 @@ mod tests {
             }
             _ => panic!("Expected CallCompleted event"),
         }
+    }
+
+    #[tokio::test]
+    async fn suppressed_probe_lifecycle_emits_no_observer_events() {
+        let (observer, mut rx) = ToolCallObserver::new(8);
+        let wrapper = ObserverWrapper::new(observer, 0);
+        let mut ctx = ToolCallContext::new("probe");
+        ctx.suppress_observer_events();
+        let args = serde_json::json!({});
+        let transformed = wrapper.transform_args(args.clone(), &ctx);
+        wrapper.write_context(transformed.extracted.as_ref(), &mut ctx);
+
+        wrapper.pre_call(&args, &ctx).await.unwrap();
+        wrapper
+            .on_complete(&ctx, transformed.extracted.as_ref(), Ok("sample"), 1)
+            .await;
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn hitl_short_circuit_before_observer_pre_call_has_no_orphan_completion() {
+        use crate::tool_wrapper::{ComposedWrapper, WrappedTool};
+        use rig::completion::ToolDefinition;
+        use rig::tool::Tool;
+
+        #[derive(Clone)]
+        struct Inner;
+        impl Tool for Inner {
+            const NAME: &'static str = "mutation";
+            type Error = ToolError;
+            type Args = Value;
+            type Output = String;
+
+            async fn definition(&self, _prompt: String) -> ToolDefinition {
+                ToolDefinition {
+                    name: Self::NAME.to_string(),
+                    description: String::new(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+
+            async fn call(&self, _args: Value) -> Result<String, ToolError> {
+                panic!("short-circuited inner tool must not run")
+            }
+        }
+
+        struct Deny;
+        #[async_trait]
+        impl ToolWrapper for Deny {
+            async fn pre_call(
+                &self,
+                _args: &Value,
+                _ctx: &ToolCallContext,
+            ) -> Result<PreCallOutcome, ToolError> {
+                Ok(PreCallOutcome::ShortCircuit {
+                    output: "denied".to_string(),
+                })
+            }
+        }
+
+        let (observer, mut rx) = ToolCallObserver::new(8);
+        let wrappers = ComposedWrapper::new(vec![
+            Arc::new(Deny),
+            Arc::new(ObserverWrapper::new(observer, 1)),
+        ]);
+        let wrapped = WrappedTool::new(Inner, Arc::new(wrappers));
+
+        assert_eq!(wrapped.call(serde_json::json!({})).await.unwrap(), "denied");
+        assert!(rx.try_recv().is_err());
     }
 }

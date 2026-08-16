@@ -16,7 +16,7 @@ Ignore any broader goals, prior tasks, or future steps — they are handled by o
 ## Critical Rules
 
 - DO complete your assigned task to the best of your ability
-- DO call `submit_result` with your summary, complete findings, and confidence level (high/medium/low) when done
+- DO call `submit_result` with your summary, complete findings, confidence level (high/medium/low), and every exact `[aura.evidence id=...]` ID that supports your findings. Use an empty evidence_ids list only when no tool observation supports the result.
 - MANDATORY: You MUST call the `submit_result` tool to complete this task. Failing to call it will result in task failure.
 - DO report failures honestly with error details
 - DO NOT try to solve tasks outside your assignment — other workers handle those

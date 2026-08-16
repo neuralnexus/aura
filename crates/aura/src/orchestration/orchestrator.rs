@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rig::client::CompletionClient;
+use rig::tool::Tool;
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -163,6 +164,14 @@ fn apply_worker_skills_override(
     }
 }
 
+fn guarded_worker_assignment_is_valid(
+    worker_name: Option<&str>,
+    has_configured_workers: bool,
+    has_execution_gate: bool,
+) -> bool {
+    !has_execution_gate || !has_configured_workers || worker_name.is_some()
+}
+
 /// Spawns a task that monitors for external cancellation or timeout,
 /// cancelling the provided token when either occurs.
 ///
@@ -233,6 +242,7 @@ fn tool_event_to_orchestrator_event(
             tool_call_id,
             tool_name,
             worker_id: tool_initiator_id,
+            production_evidence: true,
             arguments,
         },
         crate::tool_call_observer::ToolEvent::CallCompleted {
@@ -250,9 +260,122 @@ fn tool_event_to_orchestrator_event(
                 tool_call_id,
                 success,
                 duration_ms,
-                result: result_str,
+                result: evidence_safe_result(&result_str),
             }
         }
+    }
+}
+
+fn evidence_safe_result(result: &str) -> String {
+    if result.starts_with("[scratchpad:") {
+        let headline = result.lines().next().unwrap_or(result);
+        let content = format!(
+            "{headline}\n[transient payload omitted from the durable event; sha256 identifies the observed raw output]"
+        );
+        crate::tool_evidence::replace_marked_content(result, &content)
+    } else {
+        result.to_string()
+    }
+}
+
+fn attach_worker_evidence_ids(result: String, evidence_ids: &[String]) -> String {
+    if evidence_ids.is_empty() {
+        result
+    } else {
+        format!(
+            "{result}\n\nSupporting aura evidence IDs: {}",
+            evidence_ids.join(", ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod evidence_result_tests {
+    use std::collections::HashMap;
+
+    use super::{
+        OrchestratorEvent, StreamItem, evidence_safe_result, forward_internal_tool_completed,
+        forward_internal_tool_started,
+    };
+
+    #[test]
+    fn transient_scratchpad_pointer_retains_hash_but_not_exploration_instructions() {
+        let pointer = "[scratchpad: output saved to 'probe.json' (~9000 tokens, 300 lines, format=json, sha256=abc123)]\n\nThe full output is too large.\nsecret-path";
+
+        let safe = evidence_safe_result(pointer);
+
+        assert!(safe.contains("sha256=abc123"));
+        assert!(safe.contains("transient payload omitted"));
+        assert!(!safe.contains("secret-path"));
+    }
+
+    #[test]
+    fn transient_pointer_replacement_preserves_a_valid_evidence_id() {
+        use sha2::{Digest, Sha256};
+
+        let content = "[scratchpad: output saved to 'probe.json' (sha256=abc123)]\nsecret-path";
+        let hash = hex::encode(Sha256::digest(content.as_bytes()));
+        let marked = format!(
+            "{content}\n\n[aura.evidence id=ev_019c3fd6ca457ef2a05f7567b6872a13 sha256={hash}]"
+        );
+
+        let safe = evidence_safe_result(&marked);
+        let parsed = crate::parse_tool_evidence_marker(&safe).unwrap();
+        assert_eq!(parsed.evidence_id, "ev_019c3fd6ca457ef2a05f7567b6872a13");
+        assert!(parsed.content.contains("sha256=abc123"));
+        assert!(!parsed.content.contains("secret-path"));
+    }
+
+    #[test]
+    fn worker_evidence_ids_are_forwarded_to_coordinator_context() {
+        let result = super::attach_worker_evidence_ids(
+            "finding".to_string(),
+            &["ev_019c3fd6ca457ef2a05f7567b6872a13".to_string()],
+        );
+        assert!(result.contains("Supporting aura evidence IDs"));
+        assert!(result.contains("ev_019c3fd6ca457ef2a05f7567b6872a13"));
+    }
+
+    #[tokio::test]
+    async fn successful_wait_for_aggregate_is_one_production_evidence_event_pair() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut starts = HashMap::new();
+        forward_internal_tool_started(
+            Some(&tx),
+            Some(7),
+            "worker",
+            "call-1",
+            "wait_for",
+            r#"{"probe":{"tool":"status","args":{}}}"#,
+            &mut starts,
+        )
+        .await;
+        forward_internal_tool_completed(
+            Some(&tx),
+            Some(7),
+            "call-1",
+            r#"{"reason":"condition_met","last_observation":"ready","samples":2}"#,
+            &mut starts,
+        )
+        .await;
+
+        let started = rx.recv().await.unwrap().unwrap();
+        let completed = rx.recv().await.unwrap().unwrap();
+        assert!(matches!(
+            started,
+            StreamItem::OrchestratorEvent(OrchestratorEvent::ToolCallStarted {
+                production_evidence: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            completed,
+            StreamItem::OrchestratorEvent(OrchestratorEvent::ToolCallCompleted {
+                success: true,
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }
 
@@ -282,6 +405,7 @@ async fn forward_internal_tool_started(
                 tool_call_id,
                 tool_name: tool_name.to_string(),
                 worker_id: worker_id.to_string(),
+                production_evidence: tool_name == super::tools::wait_for::WaitForTool::NAME,
                 arguments,
             },
         )))
@@ -313,7 +437,7 @@ async fn forward_internal_tool_completed(
                 tool_call_id: tool_call_id.to_string(),
                 success,
                 duration_ms: start.elapsed().as_millis() as u64,
-                result: result.to_string(),
+                result: evidence_safe_result(result),
             },
         )))
         .await;
@@ -321,28 +445,28 @@ async fn forward_internal_tool_completed(
 
 /// Spawn a task that forwards tool call events to the SSE stream.
 ///
-/// Listens on the observer's broadcast channel and converts `ToolEvent`s
+/// Listens on the observer's lossless channel and converts `ToolEvent`s
 /// to `OrchestratorEvent`s, sending them through the event channel.
 pub(super) fn spawn_tool_event_forwarder(
     observer: &ToolCallObserver,
     event_tx: tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
     cancel_token: CancellationToken,
 ) {
-    let mut tool_rx = observer.subscribe();
+    let Some(mut tool_rx) = observer.take_reliable_receiver() else {
+        tracing::error!("tool event forwarder already registered");
+        return;
+    };
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 result = tool_rx.recv() => {
                     match result {
-                        Ok(tool_event) => {
+                        Some(tool_event) => {
                             let orch_event = tool_event_to_orchestrator_event(tool_event);
                             let _ = event_tx.send(Ok(StreamItem::OrchestratorEvent(orch_event))).await;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!("Tool observer lagged by {} events", n);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        None => {
                             break;
                         }
                     }
@@ -451,12 +575,14 @@ impl Orchestrator {
             None
         };
 
-        // Tool call observer for real-time streaming. The _rx receiver is consumed
-        // by spawn_tool_event_forwarder in factory.rs when the stream starts.
+        // Tool call observer for real-time streaming. The broadcast receiver is
+        // retained for compatibility; the factory takes the lossless receiver.
         let (tool_call_observer, _rx) = ToolCallObserver::new(32);
 
         // Initialize execution persistence for debugging and retry intelligence.
-        let effective_memory_dir = agent_config.effective_memory_dir();
+        let effective_memory_dir = (!agent_config.suppress_orchestration_persistence)
+            .then(|| agent_config.effective_memory_dir())
+            .flatten();
         let persistence = if let Some(memory_dir) = effective_memory_dir {
             tracing::info!(
                 "Orchestrator: Initializing execution persistence at: {}",
@@ -585,6 +711,15 @@ impl Orchestrator {
         // Create a modified config for workers with extension fields
         let mut worker_config = self.agent_config.clone();
         let worker_cfg = worker_name.and_then(|name| self.config.workers.get(name));
+        if !guarded_worker_assignment_is_valid(
+            worker_name,
+            self.config.has_workers(),
+            worker_config.tool_execution_gate.is_some(),
+        ) {
+            return Err(
+                "guarded orchestration requires every task to name a configured worker".into(),
+            );
+        }
 
         // Resolve per-worker LLM override (falls back to [agent.llm] when absent)
         if let Some(override_llm) = worker_cfg.and_then(|w| w.llm.as_ref()) {
@@ -671,7 +806,11 @@ impl Orchestrator {
                 let (iter_dir, read_root) = {
                     let persistence = self.persistence.lock().await;
                     let run_dir = persistence.run_path().to_path_buf();
-                    let read_root = run_dir.parent().map(|p| p.to_path_buf()).unwrap_or(run_dir);
+                    let read_root = if persistence.is_enabled() {
+                        run_dir.parent().map(|p| p.to_path_buf()).unwrap_or(run_dir)
+                    } else {
+                        run_dir.clone()
+                    };
                     (persistence.iteration_path(), read_root)
                 };
 
@@ -679,6 +818,7 @@ impl Orchestrator {
                     sp_cfg,
                     storage_dir: &iter_dir,
                     read_root: Some(&read_root),
+                    cleanup_root: None,
                     scratchpad_tool_map,
                     context_window,
                     initial_used,
@@ -757,9 +897,9 @@ impl Orchestrator {
         // front-to-back. The gate only implements `pre_call`, so prepending it
         // leaves the documented `transform_output` ordering above untouched.
         if let Some(hitl) = worker_config.hitl.clone() {
-            let (run_id_str, session_id_owned) = {
+            let run_id_str = {
                 let p = self.persistence.lock().await;
-                (p.run_id().to_string(), p.session_id().map(String::from))
+                p.run_id().to_string()
             };
             let run_id = run_id_str.parse::<super::RunId>().map_err(
                 |e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -770,21 +910,42 @@ impl Orchestrator {
             let scope = crate::hitl::AgentScope::Worker {
                 run_id,
                 task: super::TaskIdentity::new(task_id, worker_name.map(String::from)),
-                session_id: session_id_owned.map(crate::config::SessionId::new),
+                session_id: worker_config
+                    .session_id
+                    .clone()
+                    .map(crate::config::SessionId::new),
             };
             let request_id = worker_config.request_id.clone().unwrap_or_default();
-            let gate = Arc::new(crate::hitl::HitlApprovalWrapper::new(
+            let gate = crate::hitl::HitlApprovalWrapper::new(
                 hitl.patterns.clone(),
                 hitl.route.clone(),
                 scope.clone(),
                 request_id.clone(),
-            ));
+            );
+            let gate: Arc<dyn ToolWrapper> = if hitl.strict_tool_matching() {
+                Arc::new(gate.with_strict_tool_matching())
+            } else {
+                Arc::new(gate)
+            };
             wrappers.insert(0, gate);
             worker_config.hitl_request_approval_tool = Some(crate::hitl::RequestApprovalTool::new(
                 hitl.route.clone(),
                 scope,
                 request_id,
             ));
+        }
+
+        if let Some(gate) = worker_config.tool_execution_gate.clone() {
+            wrappers.push(Arc::new(crate::tool_wrapper::ExecutionGateWrapper::new(
+                gate,
+            )));
+        }
+
+        if worker_config.emit_tool_evidence_markers {
+            wrappers.insert(
+                0,
+                Arc::new(crate::tool_evidence::ToolEvidenceMarkerWrapper::new(None)),
+            );
         }
 
         let wrapper: Arc<dyn ToolWrapper> = Arc::new(ComposedWrapper::new(wrappers));
@@ -918,6 +1079,8 @@ impl Orchestrator {
             mcp_manager: self.mcp_manager.clone(),
             fallback_tool_parsing: false,
             fallback_tool_names: vec![],
+            fallback_tool_wrapper: None,
+            fallback_tool_context_factory: None,
             context_window: worker_config.llm.context_window(),
             scratchpad_budget: worker_config
                 .scratchpad_tools_config
@@ -2315,6 +2478,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 mcp_manager: None, // Coordinator doesn't have MCP tools
                 fallback_tool_parsing: false,
                 fallback_tool_names: vec![],
+                fallback_tool_wrapper: None,
+                fallback_tool_context_factory: None,
                 context_window: None,
                 scratchpad_budget: None,
                 client_tool_names: Default::default(),
@@ -2521,10 +2686,17 @@ Assign tasks to the worker whose tools best match the required operations."#,
             shared_mcp
                 .as_ref()
                 .map(|mcp| {
-                    vec![
-                        Box::new(super::tools::wait_for::WaitForTool::new(Arc::clone(mcp)))
-                            as Box<dyn rig::tool::ToolDyn>,
-                    ]
+                    let allowed_tools = mcp
+                        .get_available_tool_names()
+                        .into_iter()
+                        .filter(|name| worker_config.tool_matches_filter(name))
+                        .collect();
+                    vec![Box::new(super::tools::wait_for::WaitForTool::with_policy(
+                        Arc::clone(mcp),
+                        allowed_tools,
+                        worker_config.tool_wrapper.clone(),
+                        worker_config.tool_context_factory.clone(),
+                    )) as Box<dyn rig::tool::ToolDyn>]
                 })
                 .unwrap_or_default()
         };
@@ -2955,6 +3127,9 @@ Assign tasks to the worker whose tools best match the required operations."#,
 
         let summary_len = self.config.result_summary_length();
         let persistence = self.persistence.lock().await;
+        if !persistence.is_enabled() {
+            return result;
+        }
         let iteration = persistence.current_iteration();
 
         match persistence
@@ -3203,6 +3378,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     let structured = submit_result_decision.lock().await.take();
                     match structured {
                         Some(output) => {
+                            let result =
+                                attach_worker_evidence_ids(output.result, &output.evidence_ids);
                             let duration_ms = start_time.elapsed().as_millis() as u64;
                             self.set_worker_span_usage(
                                 last_usage.input_tokens,
@@ -3214,7 +3391,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                 task_description,
                                 attempt,
                                 duration_ms,
-                                Ok(&output.result),
+                                Ok(&result),
                                 Some(&super::types::StructuredTaskOutput {
                                     summary: output.summary.clone(),
                                     confidence: output.confidence,
@@ -3223,7 +3400,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             )
                             .await;
                             return Ok(TaskExecutionResult {
-                                result: output.result,
+                                result,
                                 structured_output: Some(super::types::StructuredTaskOutput {
                                     summary: output.summary,
                                     confidence: output.confidence,
@@ -3837,12 +4014,9 @@ Assign tasks to the worker whose tools best match the required operations."#,
         failure_history.extend(Self::collect_iteration_failures(&plan, iteration));
         let this_iteration_failures = &failure_history[new_failure_start..];
 
-        // Drain in-flight persistence writes before reading back artifacts.
-        // Root cause: tool_wrapper.rs fire-and-forget `tokio::spawn` for
-        // on_complete means writes may still be in progress when we reach here.
-        // Clone ExecutionPersistence (cheap: just bumps Arcs) to release the
-        // MutexGuard before entering drain. on_complete tasks hold the original
-        // Arc<Mutex<...>> and need the lock for file I/O.
+        // Defensively drain persistence writes before reading back artifacts.
+        // Release the MutexGuard before entering drain because completion hooks
+        // acquire the same persistence lock for file I/O.
         {
             let drain_timeout =
                 std::time::Duration::from_millis(self.config.persistence_drain_timeout_ms());
@@ -4965,6 +5139,18 @@ mod tests {
         let config: OrchestrationConfig = toml::from_str(toml).unwrap();
         assert!(config.allow_direct_answers);
         assert!(config.allow_clarification);
+    }
+
+    #[test]
+    fn guarded_runs_reject_unassigned_tasks_when_specialized_workers_exist() {
+        assert!(!guarded_worker_assignment_is_valid(None, true, true));
+        assert!(guarded_worker_assignment_is_valid(
+            Some("telemetry"),
+            true,
+            true
+        ));
+        assert!(guarded_worker_assignment_is_valid(None, false, true));
+        assert!(guarded_worker_assignment_is_valid(None, true, false));
     }
 
     // ========================================================================

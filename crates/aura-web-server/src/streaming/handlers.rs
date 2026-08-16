@@ -1266,6 +1266,7 @@ fn handle_orchestrator_event(
             tool_name,
             worker_id,
             arguments,
+            ..
         } => {
             tracing::debug!(
                 "Orchestrator: task {:?} tool call started - {} ({})",

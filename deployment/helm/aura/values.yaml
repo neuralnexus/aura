@@ -82,6 +82,48 @@ streaming:
   # -- Streaming timeout in seconds
   timeoutSecs: 900
 
+# Durable alert-triggered investigations
+investigations:
+  # -- Enable /aura/v1/investigations, generic webhook intake, and background runners
+  enabled: false
+  # -- Concurrent investigation runners per pod
+  concurrency: 2
+  # -- Whole-investigation wall-clock timeout
+  timeoutSecs: 900
+  # -- Runner lease duration; expired runs become interrupted and require explicit retry
+  leaseSecs: 45
+  # -- Retain a redacted inline tool-output excerpt. Scratchpad payloads retain only pointer/hash metadata.
+  persistToolOutput: false
+  # -- Agent names or aliases eligible for autonomous investigations. Required with multiple agents unless server.defaultAgent is set.
+  allowedAgents: []
+  # -- Require agents with MCP tools to configure a nonempty [hitl].require_approval policy
+  requireHitl: true
+  # -- Existing Secret containing the investigation API key. Required when investigations are enabled.
+  apiKeySecret:
+    name: ""
+    key: "api-key"
+
+# Cross-instance state for A2A, HITL, and durable investigations
+# The external Redis/Valkey deployment must use maxmemory-policy=noeviction
+# and durable persistence (AOF and/or appropriately frequent RDB snapshots).
+# Aura validates command support at startup but does not require privileged
+# CONFIG access, so enforce and monitor these settings in Redis itself.
+sessionStore:
+  # -- memory or redis. Investigations require redis.
+  backend: memory
+  # -- Existing Secret containing the Redis/Valkey URL. Required when backend is redis.
+  urlSecret:
+    name: ""
+    key: "url"
+  # -- Redis/Valkey key namespace. Empty derives an isolated prefix from namespace and release name.
+  prefix: ""
+  # -- Connection timeout
+  connectTimeoutSecs: 5
+  # -- A2A task retention; 0 disables expiry
+  taskTtlSecs: 86400
+  # -- Investigation projection, timeline, and idempotency retention; 0 disables expiry
+  investigationTtlSecs: 604800
+
 # Aura TOML configuration
 # Config files are mounted in /etc/aura/ and CONFIG_PATH points to the directory.
 #
@@ -101,26 +143,26 @@ config:
   # As a string: used verbatim as config.toml.
   # As a map: each key becomes a file in /etc/aura/ (config directory pattern).
   # When empty, structured sections below are rendered into config.toml.
-  # NOTE: At minimum, [llm] and [agent] sections are required for a valid config.
+  # NOTE: At minimum, [agent] and [agent.llm] sections are required for a valid config.
   content: ""
   # Multi-config example:
   #   content:
   #     sre-agent.toml: |
-  #       [llm]
-  #       provider = "openai"
-  #       model = "gpt-4o"
-  #       api_key = "{{ env.OPENAI_API_KEY }}"
   #       [agent]
   #       name = "SRE Agent"
   #       system_prompt = "You are an SRE assistant."
+  #       [agent.llm]
+  #       provider = "openai"
+  #       model = "gpt-4o"
+  #       api_key = "{{ env.OPENAI_API_KEY }}"
   #     incident-response.toml: |
-  #       [llm]
-  #       provider = "anthropic"
-  #       model = "claude-sonnet-4-5-20250929"
-  #       api_key = "{{ env.ANTHROPIC_API_KEY }}"
   #       [agent]
   #       name = "Incident Response"
   #       system_prompt = "You are an incident response assistant."
+  #       [agent.llm]
+  #       provider = "anthropic"
+  #       model = "claude-sonnet-4-5-20250929"
+  #       api_key = "{{ env.ANTHROPIC_API_KEY }}"
 
   # -----------------------------------------------------------------------
   # Structured sections — rendered to TOML when config.content is empty.
@@ -128,7 +170,7 @@ config:
   # are rendered. Set config.content to a raw TOML string to bypass these.
   # -----------------------------------------------------------------------
 
-  # -- LLM provider configuration → [llm]
+  # -- LLM provider configuration → [agent.llm]
   llm: {}
   #   provider: openai
   #   api_key: "{{ env.OPENAI_API_KEY }}"
@@ -189,38 +231,23 @@ config:
   #   filesystem: false
   #   custom_tools: []
 
-  # -- Orchestration configuration → [orchestration]
+  # -- Human approval policy → [hitl] and [hitl.route]
+  hitl: {}
+  #   require_approval: ["*delete*", "*restart*", "*rollback*", "*update*"]
+  #   route:
+  #     mode: webhook
+  #     url: "https://approvals.example.com/aura"
+  #     timeout_secs: 900
+
+  # -- Orchestration configuration → [orchestration] and [orchestration.worker.*]
   orchestration: {}
   #   enabled: true
-  #   max_iterations: 3
-  #   quality_threshold: 0.8
-
-  # -- Orchestrator agent → [orchestrator]
-  orchestrator: {}
-  #   role: orchestrator
-  #   system_prompt: "..."
-
-  # -- Worker agents → [workers.*]
-  workers: {}
-  #   research:
-  #     role: research
-  #     specialization: "documentation search"
-  #     system_prompt: "..."
-  #     vector_stores:
-  #       - name: docs_kb
-  #         type: qdrant
-  #         url: "{{ env.QDRANT_URL }}"
-  #         collection_name: my_collection
-  #         embedding_model:
-  #           provider: openai
-  #           model: text-embedding-3-small
-  #           api_key: "{{ env.OPENAI_API_KEY }}"
-  #     mcp:
-  #       sanitize_schemas: true
-  #       servers:
-  #         tool_server:
-  #           transport: http_streamable
-  #           url: "http://example.com/mcp"
+  #   max_planning_cycles: 3
+  #   worker:
+  #     research:
+  #       description: "Documentation and code research"
+  #       preamble: "Investigate the assigned question."
+  #       mcp_filter: ["search_*", "read_*"]
 
   # -- Escape hatch: raw TOML appended after all structured sections
   extra_toml: ""

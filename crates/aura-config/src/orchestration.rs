@@ -90,7 +90,10 @@ pub struct WorkerConfig {
     /// Controls how many Rig ReAct turns (tool calls) a worker can make
     /// per task execution. Overrides `[agent].turn_depth`. Falls back to
     /// `[agent].turn_depth` → `DEFAULT_MAX_DEPTH` if not set.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::lenient_int::deserialize_option_usize"
+    )]
     pub turn_depth: Option<usize>,
 
     /// Optional per-worker LLM override.
@@ -132,12 +135,18 @@ pub struct WorkerConfig {
 pub struct TimeoutsConfig {
     /// Wall-clock budget (seconds) for one coordinator phase or one worker
     /// task. 0 disables.
-    #[serde(default = "default_per_call_timeout_secs")]
+    #[serde(
+        default = "default_per_call_timeout_secs",
+        deserialize_with = "crate::lenient_int::deserialize_u64"
+    )]
     pub per_call_timeout_secs: u64,
 
     /// Inactivity window (seconds) for coordinator and worker streams; governs
     /// silence between stream items. 0 disables.
-    #[serde(default = "default_stream_inactivity_timeout_secs")]
+    #[serde(
+        default = "default_stream_inactivity_timeout_secs",
+        deserialize_with = "crate::lenient_int::deserialize_u64"
+    )]
     pub stream_inactivity_timeout_secs: u64,
 }
 
@@ -176,36 +185,54 @@ pub struct ArtifactsConfig {
     /// Character threshold for writing large results to artifact files.
     /// Results exceeding this length are written to disk with an inline summary.
     /// Default: 4000 characters.
-    #[serde(default = "default_result_artifact_threshold")]
+    #[serde(
+        default = "default_result_artifact_threshold",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub result_artifact_threshold: usize,
 
     /// Maximum length of inline summary when a result is written to an artifact.
     /// Default: 2000 characters.
-    #[serde(default = "default_result_summary_length")]
+    #[serde(
+        default = "default_result_summary_length",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub result_summary_length: usize,
 
     /// Maximum number of prior run manifests auto-injected into the coordinator
     /// preamble as session context. Set to 0 to disable session history injection.
     /// Default: 3.
-    #[serde(default = "default_session_history_turns")]
+    #[serde(
+        default = "default_session_history_turns",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub session_history_turns: usize,
 
     /// Timeout (ms) for draining in-flight persistence writes between execute()
     /// and write_plan(). Default: 2000ms.
-    #[serde(default = "default_persistence_drain_timeout_ms")]
+    #[serde(
+        default = "default_persistence_drain_timeout_ms",
+        deserialize_with = "crate::lenient_int::deserialize_u64"
+    )]
     pub persistence_drain_timeout_ms: u64,
 
     /// Character threshold for promoting tool outputs to artifact files.
     /// Outputs exceeding this size get written to artifacts/ with an inline
     /// footer referencing the file. Set to 0 to promote all tool outputs.
     /// Default: 500.
-    #[serde(default = "default_tool_output_artifact_threshold")]
+    #[serde(
+        default = "default_tool_output_artifact_threshold",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub tool_output_artifact_threshold: usize,
 
     /// Duration threshold (ms) for promoting tool outputs to artifact files.
     /// Tool calls exceeding this duration get promoted regardless of size.
     /// Set to 0 to disable duration-based promotion. Default: 5000ms.
-    #[serde(default = "default_tool_output_duration_threshold_ms")]
+    #[serde(
+        default = "default_tool_output_duration_threshold_ms",
+        deserialize_with = "crate::lenient_int::deserialize_u64"
+    )]
     pub tool_output_duration_threshold_ms: u64,
 
     /// When true, include condensed tool reasoning traces in the continuation
@@ -217,7 +244,10 @@ pub struct ArtifactsConfig {
     /// Maximum number of run directories retained per session. When a new run
     /// is created and the directory count exceeds this limit, the oldest runs
     /// are pruned. Set to 0 to disable pruning. Default: 20.
-    #[serde(default = "default_max_session_runs")]
+    #[serde(
+        default = "default_max_session_runs",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub max_session_runs: usize,
 }
 
@@ -478,9 +508,15 @@ impl OrchestrationConfig {
 struct RawOrchestrationConfig {
     #[serde(default)]
     enabled: bool,
-    #[serde(default = "default_max_planning_cycles")]
+    #[serde(
+        default = "default_max_planning_cycles",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     max_planning_cycles: usize,
-    #[serde(default = "default_max_plan_parse_retries")]
+    #[serde(
+        default = "default_max_plan_parse_retries",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     max_plan_parse_retries: usize,
     #[serde(default)]
     worker_system_prompt: Option<String>,
@@ -494,11 +530,20 @@ struct RawOrchestrationConfig {
     allow_clarification: bool,
     #[serde(default)]
     tools_in_planning: ToolVisibility,
-    #[serde(default = "default_max_tools_per_worker")]
+    #[serde(
+        default = "default_max_tools_per_worker",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     max_tools_per_worker: usize,
-    #[serde(default = "default_duplicate_call_nudge_threshold")]
+    #[serde(
+        default = "default_duplicate_call_nudge_threshold",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     duplicate_call_nudge_threshold: usize,
-    #[serde(default = "default_duplicate_call_block_threshold")]
+    #[serde(
+        default = "default_duplicate_call_block_threshold",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     duplicate_call_block_threshold: usize,
     // Sub-tables
     #[serde(default)]
@@ -508,17 +553,35 @@ struct RawOrchestrationConfig {
     // Flat artifact fields (backward compat)
     #[serde(default, alias = "memory_path")]
     memory_dir: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::lenient_int::deserialize_option_usize"
+    )]
     result_artifact_threshold: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::lenient_int::deserialize_option_usize"
+    )]
     result_summary_length: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::lenient_int::deserialize_option_usize"
+    )]
     session_history_turns: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::lenient_int::deserialize_option_u64"
+    )]
     persistence_drain_timeout_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::lenient_int::deserialize_option_usize"
+    )]
     tool_output_artifact_threshold: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::lenient_int::deserialize_option_u64"
+    )]
     tool_output_duration_threshold_ms: Option<u64>,
 }
 
@@ -669,6 +732,37 @@ mod tests {
         let config: OrchestrationConfig = toml::from_str(toml).unwrap();
         assert!(config.enabled);
         assert_eq!(config.max_planning_cycles, 3);
+    }
+
+    #[test]
+    fn helm_whole_number_floats_deserialize() {
+        let config: OrchestrationConfig = toml::from_str(
+            r#"
+            enabled = true
+            max_planning_cycles = 4.0
+            max_tools_per_worker = 12.0
+
+            [timeouts]
+            per_call_timeout_secs = 120.0
+            stream_inactivity_timeout_secs = 30.0
+
+            [artifacts]
+            result_artifact_threshold = 5000.0
+            max_session_runs = 10.0
+
+            [worker.research]
+            description = "research"
+            preamble = "research"
+            turn_depth = 8.0
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.max_planning_cycles, 4);
+        assert_eq!(config.max_tools_per_worker, 12);
+        assert_eq!(config.per_call_timeout_secs(), 120);
+        assert_eq!(config.result_artifact_threshold(), 5000);
+        assert_eq!(config.workers["research"].turn_depth, Some(8));
     }
 
     #[test]

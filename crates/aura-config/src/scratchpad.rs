@@ -22,10 +22,16 @@ pub struct ScratchpadConfig {
     #[serde(default = "default_context_safety_margin")]
     pub context_safety_margin: f32,
     /// Maximum tokens a single extraction tool may return.
-    #[serde(default = "default_max_extraction_tokens")]
+    #[serde(
+        default = "default_max_extraction_tokens",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub max_extraction_tokens: usize,
     /// Extra turns added when scratchpad is active (to account for exploration).
-    #[serde(default = "default_turn_depth_bonus")]
+    #[serde(
+        default = "default_turn_depth_bonus",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub turn_depth_bonus: usize,
 }
 
@@ -47,7 +53,10 @@ impl Default for ScratchpadConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScratchpadToolEntry {
     /// Minimum output size (in tokens) before interception kicks in.
-    #[serde(default = "default_scratchpad_min_tokens")]
+    #[serde(
+        default = "default_scratchpad_min_tokens",
+        deserialize_with = "crate::lenient_int::deserialize_usize"
+    )]
     pub min_tokens: usize,
 }
 

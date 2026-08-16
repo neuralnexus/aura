@@ -988,6 +988,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn webhook_url_requires_a_parseable_host_and_no_credentials() {
+        assert!(WebhookUrl::new("https://approvals.example.com/aura").is_ok());
+        assert_eq!(
+            WebhookUrl::new("https://user:secret@approvals.example.com/aura").unwrap_err(),
+            WebhookUrlError::UserInfoNotAllowed
+        );
+        assert_eq!(
+            WebhookUrl::new("https://").unwrap_err(),
+            WebhookUrlError::InvalidUrl
+        );
+    }
+
+    #[test]
     fn test_glob_match_exact() {
         assert!(glob_match("hello", "hello"));
         assert!(!glob_match("hello", "world"));
@@ -1184,6 +1197,41 @@ url = "https://approvals.example.com/decide"
             other => panic!("expected Webhook route, got {:?}", other),
         }
     }
+
+    #[test]
+    fn hitl_timeouts_accept_helm_whole_number_floats() {
+        let conversational: HitlConfig = toml::from_str(
+            r#"
+            require_approval = ["*"]
+            [route]
+            mode = "conversational"
+            timeout_secs = 60.0
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            conversational.route,
+            DecisionRouteConfig::Conversational { timeout_secs: 60 }
+        ));
+
+        let webhook: HitlConfig = toml::from_str(
+            r#"
+            require_approval = ["*"]
+            [route]
+            mode = "webhook"
+            url = "https://approvals.example.com/aura"
+            timeout_secs = 900.0
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            webhook.route,
+            DecisionRouteConfig::Webhook {
+                timeout_secs: 900,
+                ..
+            }
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,14 +1260,20 @@ pub struct HitlConfig {
 pub enum DecisionRouteConfig {
     /// Attended: the approver is already at the client (default timeout 60s).
     Conversational {
-        #[serde(default = "default_conversational_timeout_secs")]
+        #[serde(
+            default = "default_conversational_timeout_secs",
+            deserialize_with = "lenient_int::deserialize_u64"
+        )]
         timeout_secs: u64,
     },
     /// Unattended: the webhook may page a human or route through chat ops
     /// (default timeout 300s).
     Webhook {
         url: WebhookUrl,
-        #[serde(default = "default_webhook_timeout_secs")]
+        #[serde(
+            default = "default_webhook_timeout_secs",
+            deserialize_with = "lenient_int::deserialize_u64"
+        )]
         timeout_secs: u64,
         /// Static webhook headers.
         #[serde(default)]
@@ -1238,10 +1292,7 @@ fn default_webhook_timeout_secs() -> u64 {
     300
 }
 
-/// A validated webhook URL.
-///
-/// NOTE (skeleton): validation is a minimal scheme check; aura-config has no
-/// URL-parsing crate today, so a full parse is a hole-fill decision.
+/// A validated HTTP webhook URL.
 #[derive(Debug, Clone)]
 pub struct WebhookUrl(String);
 
@@ -1249,17 +1300,28 @@ impl WebhookUrl {
     /// Validate and wrap a webhook URL. Rejects anything without an http(s) scheme.
     pub fn new(raw: impl Into<String>) -> Result<Self, WebhookUrlError> {
         let raw = raw.into();
-        if raw.starts_with("http://") || raw.starts_with("https://") {
-            Ok(Self(raw))
-        } else {
-            Err(WebhookUrlError::MissingHttpScheme)
+        if !raw.starts_with("http://") && !raw.starts_with("https://") {
+            return Err(WebhookUrlError::MissingHttpScheme);
         }
+        let parsed = url::Url::parse(&raw).map_err(|_| WebhookUrlError::InvalidUrl)?;
+        if parsed.host_str().is_none() {
+            return Err(WebhookUrlError::InvalidUrl);
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(WebhookUrlError::UserInfoNotAllowed);
+        }
+        Ok(Self(raw))
     }
 
     /// The URL as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.0.starts_with("https://")
     }
 }
 
@@ -1268,6 +1330,10 @@ impl WebhookUrl {
 pub enum WebhookUrlError {
     #[error("webhook url must start with http:// or https://")]
     MissingHttpScheme,
+    #[error("webhook url is invalid or has no host")]
+    InvalidUrl,
+    #[error("webhook url must not contain embedded credentials")]
+    UserInfoNotAllowed,
 }
 
 impl Serialize for WebhookUrl {

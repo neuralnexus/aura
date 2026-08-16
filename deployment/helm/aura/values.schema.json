@@ -1,0 +1,152 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "server": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "not": { "pattern": "--enable-investigations" }
+          }
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "not": { "pattern": "--enable-investigations" }
+          }
+        }
+      }
+    },
+    "extraEnv": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "not": { "const": "AURA_ENABLE_INVESTIGATIONS" }
+          }
+        },
+        "required": ["name"]
+      }
+    },
+    "investigations": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "timeoutSecs": { "type": "integer", "minimum": 15, "maximum": 604800 },
+        "leaseSecs": { "type": "integer", "minimum": 15, "maximum": 3600 },
+        "persistToolOutput": { "type": "boolean" },
+        "allowedAgents": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "requireHitl": { "type": "boolean" },
+        "apiKeySecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string", "minLength": 1 }
+          },
+          "required": ["name", "key"]
+        }
+      },
+      "required": [
+        "enabled",
+        "concurrency",
+        "timeoutSecs",
+        "leaseSecs",
+        "persistToolOutput",
+        "allowedAgents",
+        "requireHitl",
+        "apiKeySecret"
+      ]
+    },
+    "sessionStore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "backend": { "type": "string", "enum": ["memory", "redis"] },
+        "urlSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string", "minLength": 1 }
+          },
+          "required": ["name", "key"]
+        },
+        "prefix": { "type": "string" },
+        "connectTimeoutSecs": { "type": "integer", "minimum": 1 },
+        "taskTtlSecs": { "type": "integer", "minimum": 0, "maximum": 3155760000 },
+        "investigationTtlSecs": { "type": "integer", "minimum": 0, "maximum": 3155760000 }
+      },
+      "required": [
+        "backend",
+        "urlSecret",
+        "prefix",
+        "connectTimeoutSecs",
+        "taskTtlSecs",
+        "investigationTtlSecs"
+      ]
+    }
+  },
+  "required": ["investigations", "sessionStore"],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "investigations": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          }
+        },
+        "required": ["investigations"]
+      },
+      "then": {
+        "properties": {
+          "investigations": {
+            "properties": {
+              "apiKeySecret": {
+                "properties": { "name": { "minLength": 1 } }
+              }
+            }
+          },
+          "sessionStore": {
+            "properties": { "backend": { "const": "redis" } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "sessionStore": {
+            "properties": { "backend": { "const": "redis" } },
+            "required": ["backend"]
+          }
+        },
+        "required": ["sessionStore"]
+      },
+      "then": {
+        "properties": {
+          "sessionStore": {
+            "properties": {
+              "urlSecret": {
+                "properties": { "name": { "minLength": 1 } }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

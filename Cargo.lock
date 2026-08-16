@@ -314,6 +314,7 @@ dependencies = [
  "toml 0.8.23",
  "toml_edit 0.22.27",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -392,6 +393,8 @@ dependencies = [
  "rig-core",
  "serde",
  "serde_json",
+ "subtle",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tokio-test",
@@ -3603,10 +3606,13 @@ dependencies = [
  "num-bigint",
  "percent-encoding",
  "pin-project-lite",
+ "rustls 0.23.40",
+ "rustls-native-certs",
  "ryu",
  "sha1_smol",
  "socket2 0.6.3",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-util",
  "url",
 ]

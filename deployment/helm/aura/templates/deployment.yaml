@@ -1,3 +1,35 @@
+{{- if and .Values.investigations.enabled (ne .Values.sessionStore.backend "redis") }}
+{{- fail "investigations require sessionStore.backend=redis for durable, cross-pod state" }}
+{{- end }}
+{{- if and .Values.investigations.enabled (not .Values.investigations.apiKeySecret.name) }}
+{{- fail "investigations require investigations.apiKeySecret.name" }}
+{{- end }}
+{{- if and (eq .Values.sessionStore.backend "redis") (not .Values.sessionStore.urlSecret.name) }}
+{{- fail "sessionStore.backend=redis requires sessionStore.urlSecret.name" }}
+{{- end }}
+{{- if gt (int .Values.investigations.leaseSecs) (int .Values.investigations.timeoutSecs) }}
+{{- fail "investigations.leaseSecs must not exceed investigations.timeoutSecs" }}
+{{- end }}
+{{- range $arg := .Values.server.args }}
+{{- if or (contains "--enable-investigations" (toString $arg)) (contains "AURA_ENABLE_INVESTIGATIONS" (toString $arg)) }}
+{{- fail "server.args must not override investigation activation; use investigations.enabled so deployment safety checks apply" }}
+{{- end }}
+{{- end }}
+{{- range $command := .Values.server.command }}
+{{- if contains "--enable-investigations" (toString $command) }}
+{{- fail "server.command must not set --enable-investigations; use investigations.enabled so deployment safety checks apply" }}
+{{- end }}
+{{- end }}
+{{- if and (not .Values.investigations.enabled) .Values.server.command }}
+{{- if or (ne (len .Values.server.command) 1) (ne (toString (first .Values.server.command)) "./aura-web-server") }}
+{{- fail "custom server.command is not allowed while investigations.enabled=false because wrappers can bypass rollout safety" }}
+{{- end }}
+{{- end }}
+{{- range $env := .Values.extraEnv }}
+{{- if eq $env.name "AURA_ENABLE_INVESTIGATIONS" }}
+{{- fail "extraEnv must not set AURA_ENABLE_INVESTIGATIONS; use investigations.enabled so deployment safety checks apply" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,7 +45,11 @@ spec:
     matchLabels:
       {{- include "aura.selectorLabels" . | nindent 6 }}
   strategy:
+    {{- if .Values.investigations.enabled }}
+    type: Recreate
+    {{- else }}
     {{- toYaml .Values.strategy | nindent 4 }}
+    {{- end }}
   template:
     metadata:
       annotations:
@@ -84,6 +120,46 @@ spec:
               value: {{ .Values.streaming.emitReasoning | quote }}
             - name: STREAMING_TIMEOUT_SECS
               value: {{ .Values.streaming.timeoutSecs | quote }}
+            # Durable investigation control plane
+            - name: AURA_ENABLE_INVESTIGATIONS
+              value: {{ .Values.investigations.enabled | quote }}
+            - name: AURA_INVESTIGATION_CONCURRENCY
+              value: {{ .Values.investigations.concurrency | quote }}
+            - name: AURA_INVESTIGATION_TIMEOUT_SECS
+              value: {{ .Values.investigations.timeoutSecs | quote }}
+            - name: AURA_INVESTIGATION_LEASE_SECS
+              value: {{ .Values.investigations.leaseSecs | quote }}
+            - name: AURA_INVESTIGATION_PERSIST_TOOL_OUTPUT
+              value: {{ .Values.investigations.persistToolOutput | quote }}
+            - name: AURA_INVESTIGATION_ALLOWED_AGENTS
+              value: {{ join "," .Values.investigations.allowedAgents | quote }}
+            - name: AURA_INVESTIGATION_REQUIRE_HITL
+              value: {{ .Values.investigations.requireHitl | quote }}
+            {{- if .Values.investigations.apiKeySecret.name }}
+            - name: AURA_INVESTIGATION_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.investigations.apiKeySecret.name | quote }}
+                  key: {{ .Values.investigations.apiKeySecret.key | quote }}
+            {{- end }}
+            # Shared session state
+            - name: AURA_SESSION_STORE
+              value: {{ .Values.sessionStore.backend | quote }}
+            - name: AURA_SESSION_STORE_PREFIX
+              value: {{ default (printf "aura:%s:%s" .Release.Namespace (include "aura.fullname" .)) .Values.sessionStore.prefix | quote }}
+            - name: AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS
+              value: {{ .Values.sessionStore.connectTimeoutSecs | quote }}
+            - name: AURA_SESSION_STORE_TASK_TTL_SECS
+              value: {{ .Values.sessionStore.taskTtlSecs | quote }}
+            - name: AURA_SESSION_STORE_INVESTIGATION_TTL_SECS
+              value: {{ .Values.sessionStore.investigationTtlSecs | quote }}
+            {{- if .Values.sessionStore.urlSecret.name }}
+            - name: AURA_SESSION_STORE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sessionStore.urlSecret.name | quote }}
+                  key: {{ .Values.sessionStore.urlSecret.key | quote }}
+            {{- end }}
             # Server identifier from pod name
             - name: SERVER_GUID
               valueFrom:
@@ -92,6 +168,7 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if or .Values.secrets.existingSecret (include "aura.createSecret" .) .Values.extraEnvFrom }}
           envFrom:
             {{- if or .Values.secrets.existingSecret (include "aura.createSecret" .) }}
             - secretRef:
@@ -100,6 +177,7 @@ spec:
             {{- with .Values.extraEnvFrom }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- end }}
           {{- if .Values.probes.startup.enabled }}
           startupProbe:
             httpGet:
@@ -120,7 +198,7 @@ spec:
           {{- if .Values.probes.readiness.enabled }}
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: http
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
